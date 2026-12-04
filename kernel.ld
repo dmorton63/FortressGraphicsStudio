@@ -22,10 +22,16 @@ SECTIONS
         *(.rodata .rodata.*)
     } :rodata
 
-    .requests : {
-        KEEP(*(.requests_start_marker))
-        KEEP(*(.requests))
-        KEEP(*(.requests_end_marker))
+    .limine_requests_start_marker : {
+        KEEP(*(.limine_requests_start_marker))
+    } :rodata
+
+    .limine_requests : {
+        KEEP(*(.limine_requests))
+    } :rodata
+
+    .limine_requests_end_marker : {
+        KEEP(*(.limine_requests_end_marker))
     } :rodata
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));

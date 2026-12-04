@@ -3,21 +3,23 @@
 
 #include "limine.h"
 
-__attribute__((used, section(".requests")))
+__attribute__((used, section(".limine_requests")))
+static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(0);
+__attribute__((used, section(".limine_requests_start_marker")))
 static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
-__attribute__((used, section(".requests")))
+__attribute__((used, section(".limine_requests")))
 static volatile struct limine_framebuffer_request framebuffer_request = {
     .id = LIMINE_FRAMEBUFFER_REQUEST_ID
 };
-__attribute__((used, section(".requests")))
+__attribute__((used, section(".limine_requests")))
 static volatile struct limine_memmap_request memmap_request = {
     .id = LIMINE_MEMMAP_REQUEST_ID
 };
-__attribute__((used, section(".requests")))
+__attribute__((used, section(".limine_requests")))
 static volatile struct limine_hhdm_request hhdm_request = {
     .id = LIMINE_HHDM_REQUEST_ID
 };
-__attribute__((used, section(".requests")))
+__attribute__((used, section(".limine_requests_end_marker")))
 static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
 
 static volatile struct limine_framebuffer *screen;
@@ -107,6 +109,19 @@ static void *pmm_phys_to_virt(uintptr_t physical)
 
 extern void outb(uint16_t port, uint8_t value);
 extern uint8_t inb(uint16_t port);
+
+static void debug_char(char c)
+{
+    outb(0xe9, (uint8_t)c);
+}
+
+static void debug_string(const char *text)
+{
+    while (*text != '\0') {
+        debug_char(*text++);
+    }
+    debug_char('\n');
+}
 
 static uint32_t color(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -270,10 +285,13 @@ void mouse_handler(void)
 
 void kmain(void)
 {
+    debug_string("KMAIN");
     if (framebuffer_request.response == NULL ||
         framebuffer_request.response->framebuffer_count < 1) {
+        debug_string("NO FRAMEBUFFER");
         for (;;) __asm__ volatile("hlt");
     }
+    debug_string("FRAMEBUFFER");
 
     screen = framebuffer_request.response->framebuffers[0];
     screen_width = screen->width;
@@ -281,18 +299,23 @@ void kmain(void)
     pmm_init();
     uintptr_t test_page = pmm_alloc_page();
     (void)pmm_phys_to_virt(test_page);
+    debug_string("PMM");
     if (screen_width > 1600) screen_width = 1600;
     if (screen_height > 900) screen_height = 900;
     cursor_x = screen_width / 2;
     cursor_y = screen_height / 2;
 
     idt_install();
+    debug_string("IDT");
     pic_remap();
+    debug_string("PIC");
     enable_mouse();
+    debug_string("MOUSE ENABLE");
     __asm__ volatile("sti");
 
     clear(color(8, 12, 24));
     present();
+    debug_string("FIRST PRESENT");
 
     int frame = 0;
     while (!boot_requested) {
