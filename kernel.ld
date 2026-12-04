@@ -16,6 +16,8 @@ SECTIONS
         *(.text .text.*)
     } :text
 
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
     .rodata : {
         *(.rodata .rodata.*)
     } :rodata
@@ -25,6 +27,8 @@ SECTIONS
         KEEP(*(.requests))
         KEEP(*(.requests_end_marker))
     } :rodata
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
 
     .data : {
         *(.data .data.*)

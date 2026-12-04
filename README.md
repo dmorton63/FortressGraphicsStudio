@@ -10,6 +10,7 @@ A small x86-64 software-rendered operating system built on the Limine protocol.
 - Rotating wireframe 3D cube
 - PS/2 keyboard and mouse input
 - USB HID implementation boundary
+- Limine memmap/HHDM page allocator
 - BIOS and UEFI bootable ISO
 - QEMU launch targets
 

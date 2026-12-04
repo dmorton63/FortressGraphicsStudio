@@ -10,6 +10,14 @@ static volatile struct limine_framebuffer_request framebuffer_request = {
     .id = LIMINE_FRAMEBUFFER_REQUEST_ID
 };
 __attribute__((used, section(".requests")))
+static volatile struct limine_memmap_request memmap_request = {
+    .id = LIMINE_MEMMAP_REQUEST_ID
+};
+__attribute__((used, section(".requests")))
+static volatile struct limine_hhdm_request hhdm_request = {
+    .id = LIMINE_HHDM_REQUEST_ID
+};
+__attribute__((used, section(".requests")))
 static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
 
 static volatile struct limine_framebuffer *screen;
@@ -23,6 +31,79 @@ static uint8_t mouse_packet[3];
 static uint8_t mouse_packet_index;
 static int mouse_ready;
 static int boot_requested;
+
+struct pmm_region {
+    uint64_t base;
+    uint64_t end;
+};
+
+static struct pmm_region pmm_regions[32];
+static uint64_t pmm_region_count;
+static uint64_t pmm_current_region;
+static uint64_t pmm_next_page;
+static uint64_t hhdm_offset;
+
+static uint64_t align_up(uint64_t value, uint64_t alignment)
+{
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+static void pmm_init(void)
+{
+    hhdm_offset = hhdm_request.response != NULL
+        ? hhdm_request.response->offset
+        : 0;
+
+    if (memmap_request.response == NULL) {
+        return;
+    }
+
+    struct limine_memmap_response *response = memmap_request.response;
+    for (uint64_t i = 0;
+         i < response->entry_count && pmm_region_count < 32;
+         i++) {
+        struct limine_memmap_entry *entry = response->entries[i];
+        if (entry->type != LIMINE_MEMMAP_USABLE) {
+            continue;
+        }
+
+        uint64_t base = align_up(entry->base, 4096);
+        uint64_t end = entry->base + entry->length;
+        end &= ~(uint64_t)(4095);
+        if (base >= end) {
+            continue;
+        }
+        pmm_regions[pmm_region_count].base = base;
+        pmm_regions[pmm_region_count].end = end;
+        pmm_region_count++;
+    }
+
+    if (pmm_region_count > 0) {
+        pmm_next_page = pmm_regions[0].base;
+    }
+}
+
+static uintptr_t pmm_alloc_page(void)
+{
+    while (pmm_current_region < pmm_region_count) {
+        struct pmm_region *region = &pmm_regions[pmm_current_region];
+        if (pmm_next_page + 4096 <= region->end) {
+            uintptr_t physical = (uintptr_t)pmm_next_page;
+            pmm_next_page += 4096;
+            return physical;
+        }
+        pmm_current_region++;
+        if (pmm_current_region < pmm_region_count) {
+            pmm_next_page = pmm_regions[pmm_current_region].base;
+        }
+    }
+    return 0;
+}
+
+static void *pmm_phys_to_virt(uintptr_t physical)
+{
+    return (void *)(uintptr_t)(physical + hhdm_offset);
+}
 
 extern void outb(uint16_t port, uint8_t value);
 extern uint8_t inb(uint16_t port);
@@ -197,6 +278,9 @@ void kmain(void)
     screen = framebuffer_request.response->framebuffers[0];
     screen_width = screen->width;
     screen_height = screen->height;
+    pmm_init();
+    uintptr_t test_page = pmm_alloc_page();
+    (void)pmm_phys_to_virt(test_page);
     if (screen_width > 1600) screen_width = 1600;
     if (screen_height > 900) screen_height = 900;
     cursor_x = screen_width / 2;
