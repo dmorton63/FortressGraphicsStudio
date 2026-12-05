@@ -1,5 +1,5 @@
 #include "mesh.h"
-#include "serial.h"
+#include "platform.h"
 #include "util.h"
 
 static struct mesh meshes[MESH_MAX];

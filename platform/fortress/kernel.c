@@ -35,6 +35,7 @@ static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARK
 #include "trig.h"
 #include "ui.h"
 #include "util.h"
+#include "io.h"
 
 static struct scene studio_scene;
 

@@ -64,14 +64,18 @@ void gfx_set_clip(struct rect r)
     clip.h = y1 > y0 ? y1 - y0 : 0;
 }
 
+static void fill32(uint32_t *dest, uint32_t color, size_t count)
+{
+#if defined(__x86_64__) && defined(__GNUC__)
+    __asm__ volatile("rep stosl" : "+D"(dest), "+c"(count) : "a"(color) : "memory");
+#else
+    while (count-- > 0) *dest++ = color;
+#endif
+}
+
 void gfx_clear(uint32_t color)
 {
-    uint64_t count = (uint64_t)screen_w * (uint64_t)screen_h;
-    void *dest = back_buffer;
-    __asm__ volatile("rep stosl"
-                     : "+D"(dest), "+c"(count)
-                     : "a"(color)
-                     : "memory");
+    fill32(back_buffer, color, (size_t)screen_w * (size_t)screen_h);
 }
 
 void gfx_pixel(int x, int y, uint32_t color)
@@ -94,12 +98,7 @@ void gfx_hline(int x0, int x1, int y, uint32_t color)
     if (x1 > clip.x + clip.w - 1) x1 = clip.x + clip.w - 1;
     if (x0 > x1) return;
 
-    uint64_t count = (uint64_t)(x1 - x0 + 1);
-    void *dest = &back_buffer[y * screen_w + x0];
-    __asm__ volatile("rep stosl"
-                     : "+D"(dest), "+c"(count)
-                     : "a"(color)
-                     : "memory");
+    fill32(&back_buffer[y * screen_w + x0], color, (size_t)(x1 - x0 + 1));
 }
 
 void gfx_line(int x0, int y0, int x1, int y1, uint32_t color)

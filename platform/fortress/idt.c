@@ -1,5 +1,7 @@
 #include <stdint.h>
 
+#include "io.h"
+
 struct idt_entry {
     uint16_t offset_low;
     uint16_t selector;

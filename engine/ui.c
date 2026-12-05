@@ -2,11 +2,9 @@
 #include "gfx.h"
 #include "input.h"
 #include "mesh.h"
-#include "mm.h"
-#include "power.h"
 #include "render3d.h"
 #include "trig.h"
-#include "serial.h"
+#include "platform.h"
 #include "util.h"
 
 #define MENU_H 22
@@ -82,6 +80,13 @@ static const struct menu menus[] = {
     {"HELP", {{"Controls", ACT_HELP_KEYS}, {"About", ACT_ABOUT}}, 2},
 };
 #define MENU_COUNT ((int)(sizeof(menus) / sizeof(menus[0])))
+
+static const char *menu_label(const struct menu_item *item)
+{
+    if (item->action == ACT_SHUTDOWN) return platform_quit_label();
+    if (item->action == ACT_REBOOT) return platform_restart_label();
+    return item->label;
+}
 
 static const char *tab_names[] = {"ASSETS", "MATERIALS", "SHADERS", "AUDIO", "SCRIPTS"};
 #define TAB_COUNT 5
@@ -243,6 +248,13 @@ static void layout(void)
     r_ai_input = (struct rect){r_ai.x + 6, r_ai.y + r_ai.h - 26, r_ai.w - 12, 20};
 }
 
+void ui_resize(void)
+{
+    screen_w = gfx_width();
+    screen_h = gfx_height();
+    layout();
+}
+
 void ui_init(struct scene *s)
 {
     scene = s;
@@ -277,15 +289,10 @@ static void request_power(enum power_request request)
 static void power_tick(void)
 {
     if (pending_power == POWER_NONE || --power_countdown > 0) return;
-    if (pending_power == POWER_REBOOT) power_reboot();
-
-    power_shutdown();
-    const char *msg = "It is now safe to turn off your computer.";
-    gfx_clear(rgb(0, 0, 0));
-    gfx_text_scaled((screen_w - gfx_text_width(msg) * 2) / 2, screen_h / 2 - 8, msg,
-                    rgb(255, 170, 40), 2);
-    gfx_present();
-    for (;;) __asm__ volatile("cli; hlt");
+    enum power_request request = pending_power;
+    pending_power = POWER_NONE;
+    if (request == POWER_REBOOT) platform_restart();
+    else platform_quit();
 }
 
 /* ---------- AI command help ---------- */
@@ -940,7 +947,7 @@ static struct rect menu_dropdown_rect(int index)
 {
     int w = 0;
     for (int i = 0; i < menus[index].item_count; i++) {
-        int tw = gfx_text_width(menus[index].items[i].label);
+        int tw = gfx_text_width(menu_label(&menus[index].items[i]));
         if (tw > w) w = tw;
     }
     return (struct rect){menu_title_x(index) - 6, MENU_H, w + 28, menus[index].item_count * 20 + 4};
@@ -1697,7 +1704,7 @@ static void draw_dropdown(void)
     for (int i = 0; i < menus[open_menu].item_count; i++) {
         struct rect item = {d.x + 2, d.y + 2 + i * 20, d.w - 4, 20};
         if (rect_contains(item, m->x, m->y)) gfx_fill_rect(item.x, item.y, item.w, item.h, C_SELECT);
-        gfx_text(item.x + 10, item.y + 6, menus[open_menu].items[i].label, C_TEXT);
+        gfx_text(item.x + 10, item.y + 6, menu_label(&menus[open_menu].items[i]), C_TEXT);
     }
 }
 
@@ -1812,7 +1819,8 @@ static void draw_info(void)
     k_format(line, sizeof(line), "Lights %d  Meshes %d", scene_count_kind(scene, OBJECT_LIGHT),
              scene_count_kind(scene, OBJECT_MESH));
     gfx_text(r_info.x + 10, y + 42, line, C_DIM);
-    k_format(line, sizeof(line), "RAM free  %u MiB", (unsigned int)(mm_free_bytes() >> 20));
+    k_format(line, sizeof(line), "RAM free  %u MiB  (%s)", (unsigned int)(platform_free_memory() >> 20),
+             platform_name());
     gfx_text(r_info.x + 10, y + 56, line, C_DIM);
 }
 
@@ -2110,5 +2118,5 @@ void ui_draw(void)
     draw_toolbar();
     draw_menu_bar();
     draw_dropdown();
-    draw_cursor();
+    if (!platform_native_cursor()) draw_cursor();
 }

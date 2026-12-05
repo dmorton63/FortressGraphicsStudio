@@ -3,6 +3,7 @@
 #include "power.h"
 #include "serial.h"
 #include "util.h"
+#include "io.h"
 
 void power_shutdown(void)
 {

@@ -1,11 +1,17 @@
-# GraphicsOS
+# Fortress Studio
 
-A small x86-64 software-rendered operating system built on the Limine protocol.
+A software-rendered 3D graphics workstation. The engine is portable C with no
+OS dependencies; small platform hosts run it:
 
-## Fortress Studio
+- **Windows** (primary) – a normal `.exe`; Windows handles windowing, files,
+  and later networking
+- **Fortress OS** – the original x86-64 Limine kernel, which boots straight
+  into the studio
 
-The OS boots straight into **Fortress Studio**, a 3D editor shell using the
-professional Unreal/Unity-style layout:
+## The studio
+
+Fortress Studio is a 3D editor shell using the professional Unreal/Unity-style
+layout:
 
 ```
  ---------------------------------------------------
@@ -63,18 +69,40 @@ professional Unreal/Unity-style layout:
 ### Scene model
 
 - **Materials** – `struct material { name, base_color, roughness, metallic }`
-  shared by objects through an index (`src/scene.h`)
+  shared by objects through an index (`engine/scene.h`)
 - **Lights** – `OBJECT_LIGHT` objects with color and intensity, up to 8 used
   for shading, listed in the hierarchy as `Light_N`
-- **Meshes** – Wavefront `.obj` files in `assets/` are shipped as Limine
-  modules (`module_path` in `limine.conf`) and parsed at boot by
-  `src/mesh.c` (fixed point, triangles/quads/n-gons, `v/vt/vn` indices).
-  Add a file to `assets/` and a `module_path` line to load it.
-  `tools/gen_meshes.py` regenerates the sample torus, pyramid and gem
+- **Meshes** – Wavefront `.obj` files in `assets/` are parsed by
+  `engine/mesh.c` (fixed point, triangles/quads/n-gons, `v/vt/vn` indices).
+  On Windows every `assets\*.obj` next to the EXE is loaded at startup. On
+  Fortress OS they ship as Limine modules, so add a `module_path` line to
+  `limine.conf` as well. `tools/gen_meshes.py` regenerates the sample torus,
+  pyramid and gem
+
+## Platform interface
+
+Each host implements `engine/platform.h` (`klog`, platform name, free memory,
+quit/restart and their menu labels, native cursor) and `engine/input.h`
+(mouse state, key queue, per-frame reset). It then drives the engine:
+`gfx_init` → load meshes → `scene_reset` → `ui_init`, then each frame
+`ui_update` → `ui_draw` → `gfx_present` → copy the frame to the screen.
+The engine keeps integer-only maths so it still builds for the kernel
+(`-mno-sse`).
+
+## Windows host (`platform/win32`)
+
+- Resizable Win32 window; the frame is shown with `StretchDIBits`, at an
+  integer pixel scale on high-DPI screens when it fits
+- Uses the Windows cursor; mouse, buttons (with capture while dragging) and
+  keyboard come from window messages
+- Pinned to 60 fps with `QueryPerformanceCounter`
+- File → Exit closes the app; Restart Studio relaunches it
+- Debug log: `studio.log` next to the EXE (the Windows version of
+  `serial.log`), also sent to `OutputDebugString`
+
+## Fortress OS host (`platform/fortress`)
 
 Press any key or move the mouse on the splash screen to start.
-
-## Kernel features
 
 - Limine higher-half kernel entry (BIOS and UEFI bootable ISO)
 - Double-buffered 32-bit software framebuffer, 8x8 bitmap font, integer-only 3D
@@ -83,26 +111,46 @@ Press any key or move the mouse on the splash screen to start.
   tracks the host pointer exactly in QEMU/VMware; relative PS/2 is the fallback
 - Limine memmap/HHDM page allocator
 - Shutdown via VM power-off ports (QEMU, Bochs, VirtualBox) and reboot via the
-  8042 reset line (`src/power.c`); full ACPI is on the roadmap
+  8042 reset line (`platform/fortress/power.c`); full ACPI is on the roadmap
 - USB HID implementation boundary (stub)
 
 ## Source layout
 
 | File | Purpose |
 | --- | --- |
-| `src/kernel.c` | Limine requests, init, splash screen, main loop |
-| `src/gfx.c` | Back buffer, clipping, primitives, text, present |
-| `src/render3d.c` | Camera, mesh/primitive rendering, lighting, gizmos, previews, picking |
-| `src/scene.c` | Scene objects, lights, materials and selection |
-| `src/mesh.c` | OBJ loader and mesh pool |
-| `src/ui.c` | Studio layout, menus, panels, AI assistant |
-| `src/input.c` | PS/2 keyboard and mouse polling |
-| `src/mm.c` | Physical page allocator |
-| `src/power.c` | Shutdown and reboot |
-| `src/serial.c` | COM1 driver and `klog()` |
-| `src/util.c` | Freestanding libc helpers and `k_format` |
+| `engine/platform.h` | Services each host must provide |
+| `engine/input.h` | Input API and key codes each host implements |
+| `engine/gfx.c` | Back buffer, clipping, primitives, text, present |
+| `engine/render3d.c` | Camera, mesh/primitive rendering, lighting, gizmos, previews, picking |
+| `engine/scene.c` | Scene objects, lights, materials and selection |
+| `engine/mesh.c` | OBJ loader and mesh pool |
+| `engine/ui.c` | Studio layout, menus, panels, AI assistant |
+| `engine/util.c` | String helpers and `k_format` |
+| `platform/win32/main.c` | Windows host: window, input, log, assets, frame loop |
+| `platform/fortress/kernel.c` | Limine requests, init, splash screen, main loop |
+| `platform/fortress/platform.c` | Fortress OS `platform.h` implementation |
+| `platform/fortress/input.c` | PS/2 keyboard and mouse, vmmouse |
+| `platform/fortress/mm.c` | Physical page allocator |
+| `platform/fortress/power.c` | Shutdown and reboot |
+| `platform/fortress/serial.c` | COM1 driver and `klog()` |
+| `platform/fortress/libc.c` | Freestanding `memset`/`memcpy`/`memmove`/`memcmp` |
 
 ## Build
+
+### Windows EXE
+
+Cross-compiled from Linux/WSL with MinGW-w64
+(`sudo apt install mingw-w64`):
+
+```sh
+make win       # build/win/FortressStudio.exe plus build/win/assets/
+make run-win   # launch it (works directly from WSL)
+```
+
+Copy the `build/win` folder anywhere on Windows and run `FortressStudio.exe`.
+It is statically linked, so no DLLs are needed.
+
+### Fortress OS ISO
 
 Requires GCC, NASM, GNU ld, xorriso, and make.
 
@@ -112,13 +160,13 @@ make run
 ```
 
 Use `make run-bios` for the BIOS boot path. The default UEFI ISO path is
-`make run`.
+`make run`. `make` with no target builds both the ISO and the EXE.
 
-## Debug log (serial.log)
+## Fortress OS debug log (serial.log)
 
 `make run` and `make run-bios` redirect COM1 to `serial.log` in the repo root
 (`-serial file:serial.log`). Watch it live with `tail -f serial.log`.
-The kernel logs with `klog()` (`src/serial.c`); every line also goes to the
+The kernel logs with `klog()` (`platform/fortress/serial.c`); every line also goes to the
 QEMU `0xE9` debug port.
 
 Logged events:
@@ -137,12 +185,12 @@ Logged events:
 
 ## Roadmap
 
-- Replace PS/2 fallback with native xHCI USB HID
-- Add EHCI/UHCI transports
+- AI provider layer: connect the assistant to a local model (Ollama) or cloud
+  APIs through the host's networking (WinHTTP on Windows)
+- Open/save scenes and import meshes from any folder through host file dialogs
+- Mouse-wheel zoom and other host input extras
+- Linux and macOS hosts (e.g. SDL or native)
 - Add a software triangle rasterizer and depth buffer
 - 3D panel mode (studio panels as surfaces in the scene)
-- Native asset database (mesh import from boot modules is done)
-- Connect the AI Assistant to a real model
-- ACPI (FADT/DSDT `_S5`) shutdown for real hardware
-- Add webcam capture device support
-- Add voice recognition pipeline
+- Webcam capture and voice recognition through host APIs
+- Fortress OS: xHCI USB HID, ACPI shutdown, networking stack

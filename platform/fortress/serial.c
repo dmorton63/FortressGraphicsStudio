@@ -2,6 +2,7 @@
 
 #include "serial.h"
 #include "util.h"
+#include "io.h"
 
 #define COM1 0x3f8
 
@@ -50,4 +51,9 @@ void klog(const char *fmt, ...)
     va_end(args);
     serial_write(line);
     serial_write("\n");
+}
+
+void debug_string(const char *text)
+{
+    klog("%s", text);
 }

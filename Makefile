@@ -1,33 +1,52 @@
 CC := gcc
 AS := nasm
 LD := ld
+WIN_CC := x86_64-w64-mingw32-gcc
 
+ENGINE_SOURCES := $(wildcard engine/*.c)
+ENGINE_HEADERS := $(wildcard engine/*.h)
+
+# ---------- Fortress OS (freestanding kernel) ----------
+
+FORTRESS := platform/fortress
 CFLAGS := -std=c17 -O2 -g -Wall -Wextra -Werror -ffreestanding -fno-stack-protector \
-          -fno-pic -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mcmodel=kernel
+          -fno-pic -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mcmodel=kernel \
+          -Iengine -I$(FORTRESS) -I$(FORTRESS)/include
 
 KERNEL := build/graphics-os.elf
 ISO := build/graphics-os.iso
 
-.PHONY: all run run-bios clean iso
+# ---------- Windows (MinGW-w64 cross compile) ----------
 
-all: $(KERNEL)
+WIN_EXE := build/win/FortressStudio.exe
+WIN_CFLAGS := -std=c17 -O2 -Wall -Wextra -Werror -Iengine
+WIN_LDFLAGS := -mwindows -static -lgdi32 -luser32 -lwinmm
 
-build:
-	mkdir -p build
+.PHONY: all run run-bios clean iso win run-win
 
-C_SOURCES := $(wildcard src/*.c)
-ASM_SOURCES := $(wildcard src/*.asm)
-OBJECTS := $(patsubst src/%.c,build/%.o,$(C_SOURCES)) \
-           $(patsubst src/%.asm,build/%.asm.o,$(ASM_SOURCES))
+all: $(KERNEL) $(WIN_EXE)
 
-build/%.o: src/%.c $(wildcard src/*.h) include/limine.h | build
-	$(CC) $(CFLAGS) -Iinclude -c $< -o $@
+FORTRESS_SOURCES := $(wildcard $(FORTRESS)/*.c)
+ASM_SOURCES := $(wildcard $(FORTRESS)/*.asm)
+OBJECTS := $(patsubst engine/%.c,build/fortress/engine/%.o,$(ENGINE_SOURCES)) \
+           $(patsubst $(FORTRESS)/%.c,build/fortress/%.o,$(FORTRESS_SOURCES)) \
+           $(patsubst $(FORTRESS)/%.asm,build/fortress/%.asm.o,$(ASM_SOURCES))
+FORTRESS_HEADERS := $(ENGINE_HEADERS) $(wildcard $(FORTRESS)/*.h) $(wildcard $(FORTRESS)/include/*.h)
 
-build/%.asm.o: src/%.asm | build
+build/fortress/engine/%.o: engine/%.c $(FORTRESS_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/fortress/%.o: $(FORTRESS)/%.c $(FORTRESS_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/fortress/%.asm.o: $(FORTRESS)/%.asm
+	@mkdir -p $(dir $@)
 	$(AS) -f elf64 $< -o $@
 
-$(KERNEL): $(OBJECTS) kernel.ld
-	$(LD) -nostdlib -static -z noexecstack -T kernel.ld $(OBJECTS) -o $@
+$(KERNEL): $(OBJECTS) $(FORTRESS)/kernel.ld
+	$(LD) -nostdlib -static -z noexecstack -T $(FORTRESS)/kernel.ld $(OBJECTS) -o $@
 
 iso: $(ISO)
 
@@ -55,6 +74,17 @@ run: $(ISO)
 
 run-bios: $(ISO)
 	qemu-system-x86_64 -machine pc -cdrom $(ISO) -m 512M -boot d -serial file:serial.log
+
+win: $(WIN_EXE)
+
+$(WIN_EXE): $(ENGINE_SOURCES) $(ENGINE_HEADERS) $(wildcard platform/win32/*.c) $(ASSETS)
+	@mkdir -p build/win/assets
+	$(WIN_CC) $(WIN_CFLAGS) $(ENGINE_SOURCES) $(wildcard platform/win32/*.c) -o $@ $(WIN_LDFLAGS)
+	cp $(ASSETS) build/win/assets/
+
+# From WSL this launches the exe on the Windows desktop.
+run-win: $(WIN_EXE)
+	cd build/win && ./FortressStudio.exe
 
 clean:
 	rm -rf build

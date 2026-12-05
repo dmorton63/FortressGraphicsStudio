@@ -1,6 +1,7 @@
 #include "input.h"
 #include "serial.h"
 #include "util.h"
+#include "io.h"
 
 #define KEY_QUEUE_SIZE 64
 
