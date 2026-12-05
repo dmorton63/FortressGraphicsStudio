@@ -373,8 +373,8 @@ static void poll_ps2(void)
             }
             boot_requested = 1;
 
-            int nx = (int)cursor_x + dx;
-            int ny = (int)cursor_y - dy;
+            int nx = (int)cursor_x - dx;
+            int ny = (int)cursor_y + dy;
             if (nx < 0) nx = 0;
             if (nx >= (int)screen_width) nx = (int)screen_width - 1;
             if (ny < 0) ny = 0;
