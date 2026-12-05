@@ -103,6 +103,7 @@ static const struct named_color palette[] = {
 enum focus {
     FOCUS_NONE,
     FOCUS_AI,
+    FOCUS_PROP,
 };
 
 static struct scene *scene;
@@ -140,6 +141,7 @@ enum drag_mode {
     DRAG_NONE,
     DRAG_ORBIT,
     DRAG_OBJECT,
+    DRAG_PROP,
 };
 
 static enum tool current_tool;
@@ -1068,42 +1070,181 @@ static int clamp_int(int v, int lo, int hi)
     return v < lo ? lo : v > hi ? hi : v;
 }
 
-static void adjust_property(struct scene_object *o, enum prop_id id, int dir)
+static int prop_is_numeric(enum prop_id id)
+{
+    return id != P_STRETCH && id != P_MATERIAL && id != P_LIGHT_COLOR;
+}
+
+static int deg_from_units(int u)
+{
+    return (u * 360 + 128) / 256;
+}
+
+static int units_from_deg(int deg)
+{
+    deg = ((deg % 360) + 360) % 360;
+    return ((deg * 256 + 180) / 360) & 255;
+}
+
+static int get_prop_value(const struct scene_object *o, enum prop_id id)
+{
+    const struct material *mat = &scene->materials[o->material];
+    switch (id) {
+    case P_POS_X: return o->x;
+    case P_POS_Y: return o->y;
+    case P_POS_Z: return o->z;
+    case P_SCALE: return o->scale;
+    case P_ROT_X: return deg_from_units(o->pitch);
+    case P_ROT_Y: return deg_from_units(o->angle);
+    case P_ROT_Z: return deg_from_units(o->roll);
+    case P_SPIN: return o->spin;
+    case P_ROUGHNESS: return mat->roughness;
+    case P_METALLIC: return mat->metallic;
+    case P_INTENSITY: return o->intensity;
+    default: return 0;
+    }
+}
+
+static void set_prop_value(struct scene_object *o, enum prop_id id, int v)
 {
     struct material *mat = &scene->materials[o->material];
     switch (id) {
-    case P_POS_X: o->x += dir * 20; break;
-    case P_POS_Y: o->y += dir * 20; break;
-    case P_POS_Z: o->z += dir * 20; break;
-    case P_SCALE: o->scale = clamp_int(o->scale + dir * 10, 5, 300); break;
-    case P_ROT_X: o->pitch = (o->pitch + dir * 8) & 255; break;
-    case P_ROT_Y: o->angle = (o->angle + dir * 8) & 255; break;
-    case P_ROT_Z: o->roll = (o->roll + dir * 8) & 255; break;
-    case P_SPIN: o->spin = clamp_int(o->spin + dir, -16, 16); break;
-    case P_MATERIAL: {
-        int count = scene_material_count(scene);
-        o->material = (o->material + dir + count) % count;
+    case P_POS_X: o->x = clamp_int(v, -5000, 5000); break;
+    case P_POS_Y: o->y = clamp_int(v, -5000, 5000); break;
+    case P_POS_Z: o->z = clamp_int(v, -5000, 5000); break;
+    case P_SCALE: {
+        int before = scene_half_height(o);
+        o->scale = clamp_int(v, 5, 300);
+        if (is_surface(o)) o->y += scene_half_height(o) - before;
         break;
     }
-    case P_ROUGHNESS: mat->roughness = clamp_int(mat->roughness + dir * 5, 0, 100); break;
-    case P_METALLIC: mat->metallic = clamp_int(mat->metallic + dir * 5, 0, 100); break;
-    case P_INTENSITY: o->intensity = clamp_int(o->intensity + dir * 10, 0, 300); break;
-    case P_LIGHT_COLOR: {
+    case P_ROT_X: o->pitch = units_from_deg(v); break;
+    case P_ROT_Y: o->angle = units_from_deg(v); break;
+    case P_ROT_Z: o->roll = units_from_deg(v); break;
+    case P_SPIN: o->spin = clamp_int(v, -16, 16); break;
+    case P_ROUGHNESS: mat->roughness = clamp_int(v, 0, 100); break;
+    case P_METALLIC: mat->metallic = clamp_int(v, 0, 100); break;
+    case P_INTENSITY: o->intensity = clamp_int(v, 0, 300); break;
+    default: break;
+    }
+}
+
+/* Button step, and drag sensitivity as value change per pixel (num/den). */
+static void prop_steps(enum prop_id id, int *button, int *num, int *den)
+{
+    *button = 1;
+    *num = 1;
+    *den = 1;
+    switch (id) {
+    case P_POS_X: case P_POS_Y: case P_POS_Z: *button = 20; *num = 2; break;
+    case P_SCALE: *button = 10; break;
+    case P_ROT_X: case P_ROT_Y: case P_ROT_Z: *button = 15; break;
+    case P_SPIN: *den = 12; break;
+    case P_ROUGHNESS: case P_METALLIC: *button = 5; *den = 2; break;
+    case P_INTENSITY: *button = 10; break;
+    default: break;
+    }
+}
+
+static void adjust_property(struct scene_object *o, enum prop_id id, int dir)
+{
+    if (prop_is_numeric(id)) {
+        int button, num, den;
+        prop_steps(id, &button, &num, &den);
+        set_prop_value(o, id, get_prop_value(o, id) + dir * button);
+        return;
+    }
+    if (id == P_MATERIAL) {
+        int count = scene_material_count(scene);
+        o->material = (o->material + dir + count) % count;
+    } else if (id == P_LIGHT_COLOR) {
         int idx = 0;
         for (int i = 0; i < PALETTE_COUNT; i++) {
             if (palette[i].value == o->light_color) idx = i;
         }
         o->light_color = palette[(idx + dir + PALETTE_COUNT) % PALETTE_COUNT].value;
-        break;
-    }
-    default:
-        break;
     }
 }
 
 static int prop_has_buttons(enum prop_id id)
 {
     return id != P_STRETCH;
+}
+
+static struct rect prop_value_rect(int row)
+{
+    return (struct rect){r_props.x + 120, prop_row_y(row), 110, 17};
+}
+
+/* Value-field editing: press and drag left/right to scrub, click to type. */
+#define PROP_EDIT_LEN 12
+static enum prop_id prop_drag_id;
+static int prop_drag_object = -1;
+static int prop_drag_start_value;
+static int prop_drag_moved;
+static char prop_edit[PROP_EDIT_LEN];
+static int prop_edit_len;
+static int prop_edit_fresh;
+
+static void begin_prop_edit(void)
+{
+    struct scene_object *o = scene_selected(scene);
+    if (o == 0) return;
+    focus = FOCUS_PROP;
+    prop_edit_len = k_format(prop_edit, sizeof(prop_edit), "%d", get_prop_value(o, prop_drag_id));
+    prop_edit_fresh = 1;
+    klog("UI property %s edit", prop_labels[prop_drag_id]);
+}
+
+static void commit_prop_edit(int apply)
+{
+    if (focus != FOCUS_PROP) return;
+    focus = FOCUS_NONE;
+    struct scene_object *o = scene_selected(scene);
+    if (!apply || o == 0 || scene->selected != prop_drag_object) return;
+    prop_edit[prop_edit_len] = '\0';
+    int v;
+    if (prop_edit_len > 0 && token_number(prop_edit, &v)) {
+        set_prop_value(o, prop_drag_id, v);
+        klog("UI property %s = %d", prop_labels[prop_drag_id], v);
+    } else {
+        set_status("Not a number");
+    }
+}
+
+static void handle_prop_key(int key)
+{
+    if (key == KEY_ESCAPE) {
+        commit_prop_edit(0);
+    } else if (key == KEY_ENTER || key == '\t') {
+        commit_prop_edit(1);
+    } else if (key == KEY_BACKSPACE) {
+        prop_edit_fresh = 0;
+        if (prop_edit_len > 0) prop_edit[--prop_edit_len] = '\0';
+    } else if ((key >= '0' && key <= '9') || key == '-') {
+        /* The first keystroke replaces the pre-filled value. */
+        if (prop_edit_fresh) prop_edit_len = 0;
+        prop_edit_fresh = 0;
+        if (key == '-' && prop_edit_len != 0) return;
+        if (prop_edit_len >= PROP_EDIT_LEN - 1) return;
+        prop_edit[prop_edit_len++] = (char)key;
+        prop_edit[prop_edit_len] = '\0';
+    }
+}
+
+static void update_prop_drag(const struct mouse_state *m)
+{
+    struct scene_object *o = scene_selected(scene);
+    if (o == 0 || scene->selected != prop_drag_object) {
+        dragging = DRAG_NONE;
+        return;
+    }
+    int dx = m->x - drag_start_mouse_x;
+    if (!prop_drag_moved && (dx > 2 || dx < -2)) prop_drag_moved = 1;
+    if (!prop_drag_moved) return;
+    int button, num, den;
+    prop_steps(prop_drag_id, &button, &num, &den);
+    set_prop_value(o, prop_drag_id, prop_drag_start_value + dx * num / den);
 }
 
 static void handle_props_click(int x, int y)
@@ -1113,24 +1254,34 @@ static void handle_props_click(int x, int y)
     enum prop_id rows[PROP_MAX_ROWS];
     int n = prop_rows(o, rows);
     for (int row = 0; row < n; row++) {
-        if (!prop_has_buttons(rows[row])) {
-            /* Clicking the stretch value resets it. */
-            struct rect value = {r_props.x + 120, prop_row_y(row), 110, 17};
-            if (rect_contains(value, x, y) && rows[row] == P_STRETCH) {
+        enum prop_id id = rows[row];
+        if (rect_contains(prop_value_rect(row), x, y)) {
+            if (id == P_STRETCH) {
                 int before = scene_half_height(o);
                 o->stretch[0] = o->stretch[1] = o->stretch[2] = 100;
                 if (is_surface(o)) o->y += scene_half_height(o) - before;
                 set_status("Stretch reset");
+            } else if (prop_is_numeric(id)) {
+                dragging = DRAG_PROP;
+                prop_drag_id = id;
+                prop_drag_object = scene->selected;
+                prop_drag_start_value = get_prop_value(o, id);
+                prop_drag_moved = 0;
+                drag_start_mouse_x = x;
+                drag_start_mouse_y = y;
+            } else {
+                adjust_property(o, id, 1);
             }
             continue;
         }
+        if (!prop_has_buttons(id)) continue;
         if (rect_contains(prop_minus(row), x, y)) {
-            adjust_property(o, rows[row], -1);
-            klog("UI property %s -", prop_labels[rows[row]]);
+            adjust_property(o, id, -1);
+            klog("UI property %s -", prop_labels[id]);
         }
         if (rect_contains(prop_plus(row), x, y)) {
-            adjust_property(o, rows[row], 1);
-            klog("UI property %s +", prop_labels[rows[row]]);
+            adjust_property(o, id, 1);
+            klog("UI property %s +", prop_labels[id]);
         }
     }
 }
@@ -1404,6 +1555,7 @@ static void handle_click(int x, int y)
 {
     int before = scene->selected;
     klog("UI click at (%d,%d) region=%s open_menu=%d", x, y, region_name(x, y), open_menu);
+    commit_prop_edit(1);
     if (handle_menu_click(x, y)) return;
 
     focus = FOCUS_NONE;
@@ -1429,6 +1581,10 @@ static void handle_click(int x, int y)
 
 static void handle_key(int key)
 {
+    if (focus == FOCUS_PROP) {
+        handle_prop_key(key);
+        return;
+    }
     if (focus == FOCUS_AI) {
         if (key == KEY_ESCAPE) {
             focus = FOCUS_NONE;
@@ -1471,8 +1627,13 @@ void ui_update(void)
     const struct mouse_state *m = input_mouse();
 
     if (m->left_pressed) handle_click(m->x, m->y);
+    if (!m->left && dragging == DRAG_PROP) {
+        if (prop_drag_moved) klog("UI property %s dragged", prop_labels[prop_drag_id]);
+        else begin_prop_edit();
+    }
     if (!m->left) dragging = DRAG_NONE;
     if (dragging == DRAG_OBJECT) update_object_drag(m);
+    if (dragging == DRAG_PROP) update_prop_drag(m);
     if (dragging == DRAG_ORBIT && (m->x != last_mouse_x || m->y != last_mouse_y)) {
         scene->camera_yaw = (scene->camera_yaw + (m->x - last_mouse_x) / 2) & 255;
         int pitch = scene->camera_pitch + (m->y - last_mouse_y) / 2;
@@ -1714,8 +1875,17 @@ static void draw_properties(void)
         struct rect plus = prop_plus(row);
         if (minus.y + minus.h > r_props.y + r_props.h) break;
         int vx = r_props.x + 120;
+        struct rect field = prop_value_rect(row);
+        int editing = focus == FOCUS_PROP && id == prop_drag_id;
+        int scrubbing = dragging == DRAG_PROP && id == prop_drag_id;
         gfx_text(r_props.x + 10, minus.y + 5, prop_labels[id], C_DIM);
-        gfx_fill_rect(vx, minus.y, 110, 17, rgb(22, 24, 30));
+        gfx_fill_rect(vx, minus.y, 110, 17, editing ? rgb(14, 16, 22) : rgb(22, 24, 30));
+        if (editing || scrubbing) {
+            gfx_rect(field.x, field.y, field.w, field.h, C_ACCENT);
+        } else if (prop_is_numeric(id) && rect_contains(field, m->x, m->y)) {
+            gfx_rect(field.x, field.y, field.w, field.h, C_BORDER);
+            gfx_text(field.x + field.w - 22, field.y + 5, "<>", C_DIM);
+        }
         value[0] = 0;
         switch (id) {
         case P_POS_X: k_format(value, sizeof(value), "%d", o->x); break;
@@ -1725,9 +1895,9 @@ static void draw_properties(void)
         case P_STRETCH:
             k_format(value, sizeof(value), "%d %d %d %%", o->stretch[0], o->stretch[1], o->stretch[2]);
             break;
-        case P_ROT_X: k_format(value, sizeof(value), "%d deg", o->pitch * 360 / 256); break;
-        case P_ROT_Y: k_format(value, sizeof(value), "%d deg", o->angle * 360 / 256); break;
-        case P_ROT_Z: k_format(value, sizeof(value), "%d deg", o->roll * 360 / 256); break;
+        case P_ROT_X: k_format(value, sizeof(value), "%d deg", deg_from_units(o->pitch)); break;
+        case P_ROT_Y: k_format(value, sizeof(value), "%d deg", deg_from_units(o->angle)); break;
+        case P_ROT_Z: k_format(value, sizeof(value), "%d deg", deg_from_units(o->roll)); break;
         case P_SPIN: k_format(value, sizeof(value), "%d", o->spin); break;
         case P_MATERIAL:
             render_material_ball(vx + 9, minus.y + 8, 7, mat);
@@ -1748,7 +1918,16 @@ static void draw_properties(void)
             break;
         default: break;
         }
-        if (value[0]) gfx_text(vx + 6, minus.y + 5, value, C_TEXT);
+        if (editing) {
+            prop_edit[prop_edit_len] = '\0';
+            if (prop_edit_fresh && prop_edit_len > 0) {
+                gfx_fill_rect(vx + 4, minus.y + 3, gfx_text_width(prop_edit) + 4, 12, C_SELECT);
+            }
+            int cx = gfx_text(vx + 6, minus.y + 5, prop_edit, C_TEXT);
+            if ((scene->frame / 20) % 2 == 0) gfx_fill_rect(cx + 1, minus.y + 4, 2, 10, C_ACCENT);
+        } else if (value[0]) {
+            gfx_text(vx + 6, minus.y + 5, value, C_TEXT);
+        }
         if (prop_has_buttons(id)) {
             draw_button(minus, "-", rect_contains(minus, m->x, m->y));
             draw_button(plus, "+", rect_contains(plus, m->x, m->y));
@@ -1757,6 +1936,10 @@ static void draw_properties(void)
     int note_y = prop_row_y(n) + 6;
     if (is_surface(o) && note_y + 8 < r_props.y + r_props.h) {
         gfx_text(r_props.x + 10, note_y, "Roughness/metallic edit the shared material.", C_DIM);
+    }
+    note_y += 14;
+    if (note_y + 8 < r_props.y + r_props.h) {
+        gfx_text(r_props.x + 10, note_y, "Drag a value to scrub, click it to type.", C_DIM);
     }
 }
 

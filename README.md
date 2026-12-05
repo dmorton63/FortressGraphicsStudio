@@ -43,7 +43,9 @@ professional Unreal/Unity-style layout:
 - **Properties** – rows depend on the object: position, scale, stretch
   (click to reset), rotation X/Y/Z, spin, material, roughness and metallic for
   surfaces; intensity and light color for lights. Roughness/metallic edit the
-  shared material, so every object using it changes
+  shared material, so every object using it changes. Drag a value left/right to
+  scrub it, or click it to type (first key replaces the value, Enter/Tab
+  applies, Esc cancels, clicking elsewhere applies)
 - **AI Assistant** – local, offline rule-based command interpreter (click the
   panel or press Tab to type). Accepts natural phrasing with optional object
   names, commas and filler words. Try `help`, `help move`, `create a sphere`,
