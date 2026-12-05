@@ -40,6 +40,8 @@ Press any key or move the mouse on the splash screen to start.
 - Limine higher-half kernel entry (BIOS and UEFI bootable ISO)
 - Double-buffered 32-bit software framebuffer, 8x8 bitmap font, integer-only 3D
 - Polled PS/2 keyboard (set 1, shift, arrows, Delete) and mouse (buttons + motion)
+- VMware/QEMU `vmmouse` absolute pointer when available, so the studio cursor
+  tracks the host pointer exactly in QEMU/VMware; relative PS/2 is the fallback
 - Limine memmap/HHDM page allocator
 - USB HID implementation boundary (stub)
 
@@ -82,6 +84,8 @@ Logged events:
 - `MOUSE raw=.. dx=.. dy=.. -> screen move (..) pos=(..) btn=LMR` for every
   packet: raw bytes, the mouse's own delta (+dx = right, +dy = up in PS/2
   terms) and how the cursor actually moved
+- `MOUSE abs raw=(x,y) pos=(..)` for vmmouse absolute positions (0-65535 scaled
+  to the screen); the INPUT lines at boot say whether vmmouse or PS/2 is in use
 - `MOUSE sync-drop` / `overflow-drop` when bytes are discarded
 - `CLICK left|right DOWN|UP at (x,y)` on button changes
 - `UI click ... region=...`, menu selections, picks, property edits, AI commands

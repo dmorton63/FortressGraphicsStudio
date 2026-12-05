@@ -9,6 +9,22 @@ static int bounds_w;
 static int bounds_h;
 static int activity;
 
+/* VMware/QEMU "vmmouse" absolute pointer via the VMware backdoor port. */
+#define VMPORT_MAGIC 0x564d5868u
+#define VMPORT_PORT 0x5658
+#define VMMOUSE_GETVERSION 10
+#define VMMOUSE_DATA 39
+#define VMMOUSE_STATUS 40
+#define VMMOUSE_COMMAND 41
+#define VMMOUSE_CMD_ENABLE 0x45414552u
+#define VMMOUSE_CMD_ABSOLUTE 0x53424152u
+#define VMMOUSE_VERSION_ID 0x3442554au
+#define VMMOUSE_LEFT 0x20
+#define VMMOUSE_RIGHT 0x10
+#define VMMOUSE_MIDDLE 0x08
+
+static int vmmouse_active;
+
 static uint8_t packet[4];
 static int packet_index;
 static int packet_size = 3;
@@ -73,6 +89,92 @@ static uint8_t mouse_command(uint8_t command)
     return ack;
 }
 
+struct vmport_regs {
+    uint32_t a, b, c, d;
+};
+
+static struct vmport_regs vmport_call(uint32_t command, uint32_t arg)
+{
+    struct vmport_regs r;
+    __asm__ volatile("inl %%dx, %%eax"
+                     : "=a"(r.a), "=b"(r.b), "=c"(r.c), "=d"(r.d)
+                     : "a"(VMPORT_MAGIC), "b"(arg), "c"(command), "d"(VMPORT_PORT)
+                     : "memory");
+    return r;
+}
+
+static void vmmouse_init(void)
+{
+    struct vmport_regs v = vmport_call(VMMOUSE_GETVERSION, ~VMPORT_MAGIC);
+    if (v.b != VMPORT_MAGIC) {
+        klog("INPUT vmmouse not present (ebx=%x); using relative PS/2", (unsigned int)v.b);
+        return;
+    }
+    vmport_call(VMMOUSE_COMMAND, VMMOUSE_CMD_ENABLE);
+    struct vmport_regs st = vmport_call(VMMOUSE_STATUS, 0);
+    if ((st.a & 0xffff) == 0) {
+        klog("INPUT vmmouse enable gave no reply (status=%x)", (unsigned int)st.a);
+        return;
+    }
+    struct vmport_regs id = vmport_call(VMMOUSE_DATA, 1);
+    if (id.a != VMMOUSE_VERSION_ID) {
+        klog("INPUT vmmouse bad id %x", (unsigned int)id.a);
+        return;
+    }
+    vmport_call(VMMOUSE_COMMAND, VMMOUSE_CMD_ABSOLUTE);
+    vmmouse_active = 1;
+    klog("INPUT vmmouse absolute pointer enabled (cursor follows host pointer)");
+}
+
+static void apply_buttons(int left, int right)
+{
+    if (left != mouse.left) klog("CLICK left %s at (%d,%d)", left ? "DOWN" : "UP", mouse.x, mouse.y);
+    if (right != mouse.right) klog("CLICK right %s at (%d,%d)", right ? "DOWN" : "UP", mouse.x, mouse.y);
+    if (left && !mouse.left) mouse.left_pressed = 1;
+    if (!left && mouse.left) mouse.left_released = 1;
+    if (left != mouse.left || right != mouse.right) activity = 1;
+    mouse.left = left;
+    mouse.right = right;
+}
+
+static void move_cursor_to(int nx, int ny)
+{
+    if (nx < 0) nx = 0;
+    if (nx >= bounds_w) nx = bounds_w - 1;
+    if (ny < 0) ny = 0;
+    if (ny >= bounds_h) ny = bounds_h - 1;
+    if (nx != mouse.x || ny != mouse.y) activity = 1;
+    mouse.dx += nx - mouse.x;
+    mouse.dy += ny - mouse.y;
+    mouse.x = nx;
+    mouse.y = ny;
+}
+
+static void vmmouse_poll(void)
+{
+    for (int i = 0; i < 16; i++) {
+        struct vmport_regs st = vmport_call(VMMOUSE_STATUS, 0);
+        if ((st.a & 0xffff0000u) == 0xffff0000u) {
+            klog("INPUT vmmouse error status=%x; falling back to PS/2", (unsigned int)st.a);
+            vmmouse_active = 0;
+            return;
+        }
+        if ((st.a & 0xffff) < 4) return;
+        struct vmport_regs d = vmport_call(VMMOUSE_DATA, 4);
+        int old_x = mouse.x;
+        int old_y = mouse.y;
+        move_cursor_to((int)((uint64_t)(d.b & 0xffff) * (uint64_t)bounds_w / 65536),
+                       (int)((uint64_t)(d.c & 0xffff) * (uint64_t)bounds_h / 65536));
+        if (mouse.x != old_x || mouse.y != old_y) {
+            klog("MOUSE abs raw=(%u,%u) pos=(%d,%d) btn=%c%c%c", (unsigned int)(d.b & 0xffff),
+                 (unsigned int)(d.c & 0xffff), mouse.x, mouse.y,
+                 (d.a & VMMOUSE_LEFT) ? 'L' : '-', (d.a & VMMOUSE_MIDDLE) ? 'M' : '-',
+                 (d.a & VMMOUSE_RIGHT) ? 'R' : '-');
+        }
+        apply_buttons((d.a & VMMOUSE_LEFT) != 0, (d.a & VMMOUSE_RIGHT) != 0);
+    }
+}
+
 void input_init(int screen_w, int screen_h)
 {
     bounds_w = screen_w;
@@ -109,6 +211,7 @@ void input_init(int screen_w, int screen_h)
     klog("INPUT mouse get-id ack=%x id=%x -> %d-byte packets, enable ack=%x (fa=ok)",
          id_ack, id, packet_size, enable_ack);
     klog("INPUT cursor=(%d,%d) bounds=%dx%d", mouse.x, mouse.y, bounds_w, bounds_h);
+    vmmouse_init();
 }
 
 static void handle_scancode(uint8_t code)
@@ -178,46 +281,23 @@ static void handle_mouse_byte(uint8_t byte)
         return;
     }
 
+    /* With vmmouse active, PS/2 packets are just wake-up notifications. */
+    if (vmmouse_active) return;
+
     int dx = (int)packet[1] - ((packet[0] & 0x10) ? 256 : 0);
     int dy = (int)packet[2] - ((packet[0] & 0x20) ? 256 : 0);
-    int raw_dx = dx;
-    int raw_dy = dy;
-    if (dx > 32) dx = 32;
-    if (dx < -32) dx = -32;
-    if (dy > 32) dy = 32;
-    if (dy < -32) dy = -32;
-
     int left = packet[0] & 1;
     int right = (packet[0] >> 1) & 1;
     int middle = (packet[0] >> 2) & 1;
-    if (dx != 0 || dy != 0 || left || right || mouse.left || mouse.right) activity = 1;
-
-    int old_left = mouse.left;
-    int old_right = mouse.right;
-    if (left && !mouse.left) mouse.left_pressed = 1;
-    if (!left && mouse.left) mouse.left_released = 1;
-    mouse.left = left;
-    mouse.right = right;
+    int old_x = mouse.x;
+    int old_y = mouse.y;
 
     /* Axis directions intentionally match the user's requested orientation. */
-    int nx = mouse.x - dx;
-    int ny = mouse.y + dy;
-    if (nx < 0) nx = 0;
-    if (nx >= bounds_w) nx = bounds_w - 1;
-    if (ny < 0) ny = 0;
-    if (ny >= bounds_h) ny = bounds_h - 1;
-    int move_x = nx - mouse.x;
-    int move_y = ny - mouse.y;
-    mouse.dx += move_x;
-    mouse.dy += move_y;
-    mouse.x = nx;
-    mouse.y = ny;
-
+    move_cursor_to(mouse.x - dx, mouse.y + dy);
     klog("MOUSE raw=%x %x %x dx=%d dy=%d -> screen move (%d,%d) pos=(%d,%d) btn=%c%c%c",
-         packet[0], packet[1], packet[2], raw_dx, raw_dy, move_x, move_y, nx, ny,
-         left ? 'L' : '-', middle ? 'M' : '-', right ? 'R' : '-');
-    if (left != old_left) klog("CLICK left %s at (%d,%d)", left ? "DOWN" : "UP", nx, ny);
-    if (right != old_right) klog("CLICK right %s at (%d,%d)", right ? "DOWN" : "UP", nx, ny);
+         packet[0], packet[1], packet[2], dx, dy, mouse.x - old_x, mouse.y - old_y,
+         mouse.x, mouse.y, left ? 'L' : '-', middle ? 'M' : '-', right ? 'R' : '-');
+    apply_buttons(left, right);
 }
 
 void input_poll(void)
@@ -232,6 +312,7 @@ void input_poll(void)
             handle_scancode(byte);
         }
     }
+    if (vmmouse_active) vmmouse_poll();
 }
 
 void input_end_frame(void)
