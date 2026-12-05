@@ -325,16 +325,25 @@ static void enable_mouse(void)
 
 static void poll_ps2(void)
 {
-    uint8_t status = inb(0x64);
-    if ((status & 1) == 0) {
-        return;
-    }
+    for (int packet_count = 0; packet_count < 16; packet_count++) {
+        uint8_t status = inb(0x64);
+        if ((status & 1) == 0) {
+            break;
+        }
 
-    uint8_t byte = inb(0x60);
-    if ((status & 0x20) != 0) {
+        uint8_t byte = inb(0x60);
+        if ((status & 0x20) == 0) {
+            if (byte != 0xfa && byte != 0xff && byte != 0xee &&
+                byte != 0xe0 && byte != 0xe1 && byte != 0xf0) {
+                boot_requested = 1;
+                debug_string("KEY");
+            }
+            continue;
+        }
+
         if (mouse_packet_index == 0) {
             if ((byte & 0x08) == 0) {
-                return;
+                continue;
             }
             mouse_packet[0] = byte;
             mouse_packet_index = 1;
@@ -345,7 +354,7 @@ static void poll_ps2(void)
             mouse_packet[2] = byte;
             mouse_packet_index = 0;
             if ((mouse_packet[0] & 0xc0) != 0) {
-                return;
+                continue;
             }
 
             int dx = (int)mouse_packet[1] -
@@ -360,28 +369,19 @@ static void poll_ps2(void)
 
             if (dx == 0 && dy == 0 &&
                 (mouse_packet[0] & 0x07) == 0) {
-                return;
+                continue;
             }
-            if (dx != 0 || dy != 0 || (mouse_packet[0] & 0x07) != 0) {
-                boot_requested = 1;
-            }
-            if (dx != 0) {
-                int nx = (int)cursor_x + dx;
-                if (nx < 0) nx = 0;
-                if (nx >= (int)screen_width) nx = (int)screen_width - 1;
-                cursor_x = (uint32_t)nx;
-            }
-            if (dy != 0) {
-                int ny = (int)cursor_y - dy;
-                if (ny < 0) ny = 0;
-                if (ny >= (int)screen_height) ny = (int)screen_height - 1;
-                cursor_y = (uint32_t)ny;
-            }
+            boot_requested = 1;
+
+            int nx = (int)cursor_x + dx;
+            int ny = (int)cursor_y - dy;
+            if (nx < 0) nx = 0;
+            if (nx >= (int)screen_width) nx = (int)screen_width - 1;
+            if (ny < 0) ny = 0;
+            if (ny >= (int)screen_height) ny = (int)screen_height - 1;
+            cursor_x = (uint32_t)nx;
+            cursor_y = (uint32_t)ny;
         }
-    } else if (byte != 0xfa && byte != 0xff && byte != 0xee &&
-               byte != 0xe0 && byte != 0xe1 && byte != 0xf0) {
-        boot_requested = 1;
-        debug_string("KEY");
     }
 }
 
