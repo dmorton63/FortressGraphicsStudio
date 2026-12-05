@@ -3,7 +3,9 @@
 
 #define NEAR_Z 30
 #define GRID_Y (-100)
-#define MAX_FACES (SCENE_MAX_OBJECTS * 6)
+#define SPHERE_LAT 8
+#define SPHERE_LON 16
+#define MAX_FACES (SCENE_MAX_OBJECTS * SPHERE_LAT * SPHERE_LON)
 
 struct camera {
     int ys, yc;
@@ -21,7 +23,7 @@ struct face {
     int points[4][2];
     int depth;
     uint32_t color;
-    int selected;
+    int outline;
 };
 
 static struct face faces[MAX_FACES];
@@ -105,6 +107,13 @@ static void draw_empty(const struct camera *c, struct scene_object *o, int selec
                     boost ? rgb(140, 170, 255) : rgb(80, 120, 230));
 }
 
+/* Light from upper-left-front; normal components are scaled by 1024. */
+static int light_intensity(int nx, int ny, int nz)
+{
+    int light = (nx * -5 + ny * 8 + nz * -6) / 11;
+    return 90 + (light > 0 ? light * 166 / 1024 : 0);
+}
+
 static int collect_cube(const struct camera *c, struct scene_object *o, int selected,
                         int count)
 {
@@ -144,9 +153,7 @@ static int collect_cube(const struct camera *c, struct scene_object *o, int sele
         int nz = cube_normals[f][2] * 1024;
         int wnx = (nx * ac - nz * as) / 1024;
         int wnz = (nx * as + nz * ac) / 1024;
-        /* Light from upper-left-front in world space. */
-        int light = (wnx * -5 + ny * 8 + wnz * -6) / 11;
-        int intensity = 90 + (light > 0 ? light * 166 / 1024 : 0);
+        int intensity = light_intensity(wnx, ny, wnz);
 
         struct face *out = &faces[count++];
         int depth = 0;
@@ -157,9 +164,74 @@ static int collect_cube(const struct camera *c, struct scene_object *o, int sele
         }
         out->depth = depth;
         out->color = shade(o->color, intensity, 256);
-        out->selected = selected;
+        out->outline = selected;
     }
     return count;
+}
+
+static int collect_sphere(const struct camera *c, struct scene_object *o, int count)
+{
+    struct view_point view[SPHERE_LAT + 1][SPHERE_LON];
+    int screen[SPHERE_LAT + 1][SPHERE_LON][2];
+    int on_screen[SPHERE_LAT + 1][SPHERE_LON];
+    const int lat_step = 128 / SPHERE_LAT;
+    const int lon_step = 256 / SPHERE_LON;
+
+    for (int i = 0; i <= SPHERE_LAT; i++) {
+        int lat = -64 + i * lat_step;
+        int ring = o->scale * icos(lat) / 1024;
+        int y = o->scale * isin(lat) / 1024;
+        for (int j = 0; j < SPHERE_LON; j++) {
+            int lon = j * lon_step + o->angle;
+            view[i][j] = to_view(c, o->x + ring * icos(lon) / 1024, o->y + y,
+                                 o->z + ring * isin(lon) / 1024);
+            on_screen[i][j] = project(c, view[i][j], &screen[i][j][0], &screen[i][j][1]);
+        }
+    }
+
+    for (int i = 0; i < SPHERE_LAT; i++) {
+        for (int j = 0; j < SPHERE_LON && count < MAX_FACES; j++) {
+            int jn = (j + 1) % SPHERE_LON;
+            int idx[4][2] = {{i, j}, {i + 1, j}, {i + 1, jn}, {i, jn}};
+            int ok = 1;
+            for (int k = 0; k < 4; k++) ok &= on_screen[idx[k][0]][idx[k][1]];
+            if (!ok) continue;
+
+            long area = 0;
+            for (int k = 0; k < 4; k++) {
+                const int *p = screen[idx[k][0]][idx[k][1]];
+                const int *q = screen[idx[(k + 1) & 3][0]][idx[(k + 1) & 3][1]];
+                area += (long)p[0] * q[1] - (long)q[0] * p[1];
+            }
+            if (area <= 0) continue;
+
+            int lat = -64 + i * lat_step + lat_step / 2;
+            int lon = j * lon_step + lon_step / 2 + o->angle;
+            int nx = icos(lat) * icos(lon) / 1024;
+            int ny = isin(lat);
+            int nz = icos(lat) * isin(lon) / 1024;
+
+            struct face *out = &faces[count++];
+            int depth = 0;
+            for (int k = 0; k < 4; k++) {
+                out->points[k][0] = screen[idx[k][0]][idx[k][1]][0];
+                out->points[k][1] = screen[idx[k][0]][idx[k][1]][1];
+                depth += view[idx[k][0]][idx[k][1]].z;
+            }
+            out->depth = depth;
+            out->color = shade(o->color, light_intensity(nx, ny, nz), 256);
+            out->outline = 0;
+        }
+    }
+    return count;
+}
+
+static void draw_selection_ring(int cx, int cy, int r)
+{
+    for (int a = 0; a < 256; a += 8) {
+        gfx_line(cx + icos(a) * r / 1024, cy + isin(a) * r / 1024,
+                 cx + icos(a + 8) * r / 1024, cy + isin(a + 8) * r / 1024, rgb(255, 210, 60));
+    }
 }
 
 static void sort_faces_far_first(int count)
@@ -195,14 +267,17 @@ void render_scene(struct scene *s, struct rect viewport)
         struct scene_object *o = &s->objects[i];
         o->visible = 0;
         if (!o->used) continue;
-        o->visible = project(&c, to_view(&c, o->x, o->y, o->z), &o->screen_x, &o->screen_y);
+        struct view_point center = to_view(&c, o->x, o->y, o->z);
+        o->visible = project(&c, center, &o->screen_x, &o->screen_y);
+        o->screen_r = o->visible ? o->scale * c.focal / center.z : 0;
         if (o->kind == OBJECT_CUBE) count = collect_cube(&c, o, i == s->selected, count);
+        if (o->kind == OBJECT_SPHERE) count = collect_sphere(&c, o, count);
     }
 
     sort_faces_far_first(count);
     for (int i = 0; i < count; i++) {
         gfx_fill_quad((const int (*)[2])faces[i].points, faces[i].color);
-        if (faces[i].selected) {
+        if (faces[i].outline) {
             for (int k = 0; k < 4; k++) {
                 const int *p = faces[i].points[k];
                 const int *q = faces[i].points[(k + 1) & 3];
@@ -214,6 +289,9 @@ void render_scene(struct scene *s, struct rect viewport)
     for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
         struct scene_object *o = &s->objects[i];
         if (o->used && o->kind == OBJECT_EMPTY) draw_empty(&c, o, i == s->selected);
+        if (o->used && o->visible && o->kind == OBJECT_SPHERE && i == s->selected) {
+            draw_selection_ring(o->screen_x, o->screen_y, o->screen_r + 2);
+        }
     }
 
     gfx_reset_clip();

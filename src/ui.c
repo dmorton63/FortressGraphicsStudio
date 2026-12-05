@@ -2,6 +2,7 @@
 #include "gfx.h"
 #include "input.h"
 #include "mm.h"
+#include "power.h"
 #include "render3d.h"
 #include "serial.h"
 #include "util.h"
@@ -39,6 +40,9 @@ enum action {
     ACT_DESELECT,
     ACT_ADD_CUBE,
     ACT_ADD_EMPTY,
+    ACT_ADD_SPHERE,
+    ACT_SHUTDOWN,
+    ACT_REBOOT,
     ACT_AI_FOCUS,
     ACT_AI_CLEAR,
     ACT_AI_HELP,
@@ -61,9 +65,10 @@ struct menu {
 };
 
 static const struct menu menus[] = {
-    {"FILE", {{"New Scene", ACT_NEW_SCENE}, {"About", ACT_ABOUT}}, 2},
+    {"FILE", {{"New Scene", ACT_NEW_SCENE}, {"Restart", ACT_REBOOT}, {"Shut Down", ACT_SHUTDOWN},
+              {"About", ACT_ABOUT}}, 4},
     {"EDIT", {{"Duplicate", ACT_DUPLICATE}, {"Delete", ACT_DELETE}, {"Deselect", ACT_DESELECT}}, 3},
-    {"CREATE", {{"Cube", ACT_ADD_CUBE}, {"Empty", ACT_ADD_EMPTY}}, 2},
+    {"CREATE", {{"Cube", ACT_ADD_CUBE}, {"Sphere", ACT_ADD_SPHERE}, {"Empty", ACT_ADD_EMPTY}}, 3},
     {"AI", {{"Ask Assistant", ACT_AI_FOCUS}, {"Clear Chat", ACT_AI_CLEAR}, {"Commands", ACT_AI_HELP}}, 3},
     {"BUILD", {{"Build Scene", ACT_BUILD}}, 1},
     {"SETTINGS", {{"Toggle Grid", ACT_TOGGLE_GRID}, {"Toggle Animation", ACT_TOGGLE_ANIM},
@@ -139,7 +144,7 @@ static void chat_say(const char *prefix, const char *text, uint32_t color)
     if (cols > CHAT_COLS - 1) cols = CHAT_COLS - 1;
     if (cols < 8) cols = 8;
 
-    char full[256];
+    char full[512];
     k_format(full, sizeof(full), "%s%s", prefix, text);
     const char *p = full;
     while (*p != '\0') {
@@ -197,14 +202,107 @@ void ui_init(struct scene *s)
     ai_reply("Type 'help' for commands. Click here to type.");
 }
 
-/* ---------- Actions ---------- */
+/* ---------- Power ---------- */
 
-static void help_text(void)
+enum power_request {
+    POWER_NONE,
+    POWER_SHUTDOWN,
+    POWER_REBOOT,
+};
+
+static enum power_request pending_power;
+static int power_countdown;
+
+static void request_power(enum power_request request)
 {
-    ai_reply("Commands: create cube|empty, delete, duplicate, select <name>, "
-             "move x|y|z <n>, scale <n>, spin <n>, color <name>, rename <name>, "
-             "grid on|off, animate on|off, list, clear.");
+    pending_power = request;
+    /* Let a few frames render so the user sees the message first. */
+    power_countdown = 20;
+    ai_reply(request == POWER_SHUTDOWN ? "Shutting down Fortress Studio..." : "Restarting...");
+    set_status(request == POWER_SHUTDOWN ? "Shutting down..." : "Restarting...");
 }
+
+static void power_tick(void)
+{
+    if (pending_power == POWER_NONE || --power_countdown > 0) return;
+    if (pending_power == POWER_REBOOT) power_reboot();
+
+    power_shutdown();
+    const char *msg = "It is now safe to turn off your computer.";
+    gfx_clear(rgb(0, 0, 0));
+    gfx_text_scaled((screen_w - gfx_text_width(msg) * 2) / 2, screen_h / 2 - 8, msg,
+                    rgb(255, 170, 40), 2);
+    gfx_present();
+    for (;;) __asm__ volatile("cli; hlt");
+}
+
+/* ---------- AI command help ---------- */
+
+struct ai_help {
+    const char *name;
+    const char *usage;
+    const char *text;
+    const char *example;
+};
+
+static const struct ai_help ai_help_table[] = {
+    {"create", "create cube|sphere|empty",
+     "Adds a new object and selects it. Also: add, make, new, spawn.",
+     "create a sphere"},
+    {"move", "move [name] x|y|z <n> | left|right|up|down|forward|back [n] | <x> <y> <z>",
+     "Axis form moves by raw units. Direction form moves by grid spaces (50 units, default 1). "
+     "Three numbers set the absolute position. Commas are optional.",
+     "move cube_2 left 2 spaces / move x 50 / move -190, -20, 0"},
+    {"select", "select <name>", "Selects an object by name. Use 'list' to see names.",
+     "select cube_2"},
+    {"delete", "delete [name]", "Deletes the named or selected object. Also: remove.",
+     "delete sphere_4"},
+    {"duplicate", "duplicate [name]", "Copies an object beside the original. Also: copy, clone.",
+     "duplicate"},
+    {"scale", "scale [name] <5..300>", "Sets the object's half-size / radius. Also: size.",
+     "scale 120"},
+    {"spin", "spin [name] <-16..16>", "Sets rotation speed around Y. 0 stops it. Also: rotate.",
+     "spin 4"},
+    {"color", "color [name] <color>",
+     "Colors: blue orange green red yellow purple white gray cyan pink. Also: colour, paint.",
+     "color cube_1 red"},
+    {"rename", "rename <new name>", "Renames the selected object.", "rename Hero"},
+    {"list", "list", "Lists all objects in the scene.", "list"},
+    {"grid", "grid on|off", "Shows or hides the ground grid.", "grid off"},
+    {"animate", "animate on|off", "Pauses or resumes object spinning.", "animate off"},
+    {"clear", "clear", "Clears the chat log.", "clear"},
+    {"shutdown", "shutdown", "Powers off the machine. Also: exit, quit, poweroff.", "exit"},
+    {"restart", "restart", "Reboots the machine. Also: reboot.", "restart"},
+    {"help", "help [command]", "Lists commands, or explains one command.", "help move"},
+};
+#define AI_HELP_COUNT ((int)(sizeof(ai_help_table) / sizeof(ai_help_table[0])))
+
+static void help_list(void)
+{
+    char line[160];
+    int n = k_format(line, sizeof(line), "Commands:");
+    for (int i = 0; i < AI_HELP_COUNT; i++) {
+        n += k_format(line + n, sizeof(line) - (size_t)n, " %s", ai_help_table[i].name);
+    }
+    ai_reply(line);
+    ai_reply("Type 'help <command>' for details, e.g. 'help move'.");
+}
+
+static void help_command(const char *name)
+{
+    for (int i = 0; i < AI_HELP_COUNT; i++) {
+        if (!k_streq(name, ai_help_table[i].name)) continue;
+        char line[480];
+        k_format(line, sizeof(line), "%s: %s", ai_help_table[i].usage, ai_help_table[i].text);
+        ai_reply(line);
+        k_format(line, sizeof(line), "Example: %s", ai_help_table[i].example);
+        ai_reply(line);
+        return;
+    }
+    ai_reply("No help for that. Type 'help' to list commands.");
+}
+
+/* ---------- Actions ---------- */
 
 static void run_action(enum action a)
 {
@@ -237,6 +335,16 @@ static void run_action(enum action a)
         set_status(scene_add(scene, OBJECT_CUBE, palette[scene_count(scene) % PALETTE_COUNT].value) >= 0
                        ? "Cube created" : "Scene is full");
         break;
+    case ACT_ADD_SPHERE:
+        set_status(scene_add(scene, OBJECT_SPHERE, palette[scene_count(scene) % PALETTE_COUNT].value) >= 0
+                       ? "Sphere created" : "Scene is full");
+        break;
+    case ACT_SHUTDOWN:
+        request_power(POWER_SHUTDOWN);
+        break;
+    case ACT_REBOOT:
+        request_power(POWER_REBOOT);
+        break;
     case ACT_ADD_EMPTY:
         set_status(scene_add(scene, OBJECT_EMPTY, 0) >= 0 ? "Empty created" : "Scene is full");
         break;
@@ -247,7 +355,7 @@ static void run_action(enum action a)
         chat_count = 0;
         break;
     case ACT_AI_HELP:
-        help_text();
+        help_list();
         break;
     case ACT_BUILD: {
         char msg[96];
@@ -275,59 +383,249 @@ static void run_action(enum action a)
 
 /* ---------- AI assistant (local rule-based interpreter) ---------- */
 
-static int parse_axis_value(const char *args, char *axis, int *value)
+#define MAX_TOKENS 16
+#define TOKEN_LEN 24
+
+struct tokens {
+    char word[MAX_TOKENS][TOKEN_LEN];
+    int count;
+    int grid_units;
+};
+
+static int is_separator(char c)
 {
-    args = k_skip_spaces(args);
-    char a = k_tolower(*args);
-    if (a != 'x' && a != 'y' && a != 'z') return 0;
-    *axis = a;
-    return k_parse_int(args + 1, value);
+    return c == ' ' || c == ',' || c == ';' || c == ':' || c == '(' || c == ')' || c == '\t';
+}
+
+static int is_filler(const char *w)
+{
+    static const char *fillers[] = {"a", "an", "the", "please", "to", "by", "it", "object", "of"};
+    for (unsigned int i = 0; i < sizeof(fillers) / sizeof(fillers[0]); i++) {
+        if (k_streq(w, fillers[i])) return 1;
+    }
+    return 0;
+}
+
+static void tokenize(const char *text, struct tokens *t)
+{
+    t->count = 0;
+    t->grid_units = 0;
+    while (*text != '\0' && t->count < MAX_TOKENS) {
+        while (is_separator(*text)) text++;
+        if (*text == '\0') break;
+        char *w = t->word[t->count];
+        int n = 0;
+        while (*text != '\0' && !is_separator(*text)) {
+            if (n < TOKEN_LEN - 1) w[n++] = k_tolower(*text);
+            text++;
+        }
+        w[n] = '\0';
+        if (k_streq(w, "space") || k_streq(w, "spaces") || k_streq(w, "square") ||
+            k_streq(w, "squares")) {
+            t->grid_units = 1;
+            continue;
+        }
+        if (k_streq(w, "unit") || k_streq(w, "units")) continue;
+        if (!is_filler(w)) t->count++;
+    }
+}
+
+static int word_is(const char *w, const char *const *options)
+{
+    for (; *options != 0; options++) {
+        if (k_streq(w, *options)) return 1;
+    }
+    return 0;
+}
+
+static int token_number(const char *w, int *value)
+{
+    const char *p = w;
+    if (*p == '-' || *p == '+') p++;
+    if (*p < '0' || *p > '9') return 0;
+    return k_parse_int(w, value);
+}
+
+static int direction_vector(const char *w, int *dx, int *dy, int *dz)
+{
+    *dx = *dy = *dz = 0;
+    if (k_streq(w, "left")) *dx = -1;
+    else if (k_streq(w, "right")) *dx = 1;
+    else if (k_streq(w, "up")) *dy = 1;
+    else if (k_streq(w, "down")) *dy = -1;
+    else if (k_streq(w, "forward") || k_streq(w, "forwards") || k_streq(w, "away")) *dz = 1;
+    else if (k_streq(w, "back") || k_streq(w, "backward") || k_streq(w, "backwards") ||
+             k_streq(w, "toward") || k_streq(w, "towards")) *dz = -1;
+    else return 0;
+    return 1;
+}
+
+/* If the token at *pos names an object, select it and advance. */
+static void take_object_name(struct tokens *t, int *pos)
+{
+    if (*pos >= t->count) return;
+    int idx = scene_find(scene, t->word[*pos]);
+    if (idx >= 0) {
+        scene->selected = idx;
+        (*pos)++;
+    }
+}
+
+static void describe_position(const struct scene_object *o)
+{
+    char msg[96];
+    k_format(msg, sizeof(msg), "%s is now at %d, %d, %d.", o->name, o->x, o->y, o->z);
+    ai_reply(msg);
+}
+
+static void ai_move(struct scene_object *o, struct tokens *t, int pos)
+{
+    int numbers = 0;
+    int words = 0;
+    for (int i = pos; i < t->count; i++) {
+        int v, dx, dy, dz;
+        if (token_number(t->word[i], &v)) numbers++;
+        else if (direction_vector(t->word[i], &dx, &dy, &dz) ||
+                 k_streq(t->word[i], "x") || k_streq(t->word[i], "y") || k_streq(t->word[i], "z")) words++;
+        else {
+            ai_reply("I didn't understand the move. Try 'help move'.");
+            return;
+        }
+    }
+
+    if (words == 0) {
+        if (numbers != 3) {
+            ai_reply("For an absolute move give three numbers: move <x> <y> <z>. See 'help move'.");
+            return;
+        }
+        int xyz[3];
+        for (int i = 0; i < 3; i++) token_number(t->word[pos + i], &xyz[i]);
+        o->x = xyz[0];
+        o->y = xyz[1];
+        o->z = xyz[2];
+        describe_position(o);
+        return;
+    }
+
+    int used[MAX_TOKENS] = {0};
+    for (int i = pos; i < t->count; i++) {
+        int dx, dy, dz;
+        const char *w = t->word[i];
+        int is_axis = k_streq(w, "x") || k_streq(w, "y") || k_streq(w, "z");
+        if (!is_axis && !direction_vector(w, &dx, &dy, &dz)) continue;
+
+        /* Amount: the number after the word, else an unused number before it. */
+        int amount = 0;
+        int have = 0;
+        if (i + 1 < t->count && token_number(t->word[i + 1], &amount)) {
+            used[i + 1] = 1;
+            have = 1;
+        } else if (i > pos && !used[i - 1] && token_number(t->word[i - 1], &amount)) {
+            used[i - 1] = 1;
+            have = 1;
+        }
+
+        if (is_axis) {
+            if (!have) {
+                ai_reply("Give an amount after the axis, e.g. 'move x 50'.");
+                return;
+            }
+            int step = t->grid_units ? 50 : 1;
+            if (w[0] == 'x') o->x += amount * step;
+            if (w[0] == 'y') o->y += amount * step;
+            if (w[0] == 'z') o->z += amount * step;
+        } else {
+            int step = have ? amount : 1;
+            o->x += dx * step * 50;
+            o->y += dy * step * 50;
+            o->z += dz * step * 50;
+        }
+    }
+    describe_position(o);
 }
 
 static void ai_execute(const char *raw)
 {
-    char cmd[INPUT_LEN];
-    int n = 0;
-    for (const char *p = k_skip_spaces(raw); *p != '\0' && n < INPUT_LEN - 1; p++) {
-        cmd[n++] = k_tolower(*p);
-    }
-    cmd[n] = '\0';
-    if (n == 0) return;
+    static const char *const v_help[] = {"help", "?", "commands", 0};
+    static const char *const v_create[] = {"create", "add", "make", "new", "spawn", 0};
+    static const char *const v_delete[] = {"delete", "remove", "del", 0};
+    static const char *const v_dup[] = {"duplicate", "copy", "clone", 0};
+    static const char *const v_select[] = {"select", "pick", "choose", 0};
+    static const char *const v_move[] = {"move", "translate", "put", "place", 0};
+    static const char *const v_scale[] = {"scale", "size", "resize", 0};
+    static const char *const v_spin[] = {"spin", "rotate", 0};
+    static const char *const v_color[] = {"color", "colour", "paint", 0};
+    static const char *const v_shutdown[] = {"shutdown", "exit", "quit", "poweroff", "halt", 0};
+    static const char *const v_reboot[] = {"restart", "reboot", 0};
+
+    struct tokens t;
+    tokenize(raw, &t);
+    if (t.count == 0) return;
 
     chat_say("> ", raw, C_TEXT);
     klog("AI command: %s", raw);
-    struct scene_object *o = scene_selected(scene);
+
+    const char *verb = t.word[0];
     char msg[128];
     int value;
+    int pos = 1;
 
-    if (k_streq(cmd, "help") || k_streq(cmd, "?")) {
-        help_text();
-    } else if (k_streq(cmd, "create cube") || k_streq(cmd, "add cube")) {
-        run_action(ACT_ADD_CUBE);
-        o = scene_selected(scene);
-        k_format(msg, sizeof(msg), "Created %s.", o ? o->name : "nothing");
+    if (word_is(verb, v_help)) {
+        if (t.count > 1) help_command(t.word[1]);
+        else help_list();
+        return;
+    }
+    if (word_is(verb, v_shutdown) ||
+        (k_streq(verb, "power") && t.count > 1 && k_streq(t.word[1], "off")) ||
+        (k_streq(verb, "shut") && t.count > 1 && k_streq(t.word[1], "down"))) {
+        request_power(POWER_SHUTDOWN);
+        return;
+    }
+    if (word_is(verb, v_reboot)) {
+        request_power(POWER_REBOOT);
+        return;
+    }
+    if (word_is(verb, v_create)) {
+        const char *kind = t.count > 1 ? t.word[1] : "cube";
+        if (k_streq(kind, "cube") || k_streq(kind, "box")) run_action(ACT_ADD_CUBE);
+        else if (k_streq(kind, "sphere") || k_streq(kind, "ball")) run_action(ACT_ADD_SPHERE);
+        else if (k_streq(kind, "empty")) run_action(ACT_ADD_EMPTY);
+        else {
+            ai_reply("I can create: cube, sphere, empty.");
+            return;
+        }
+        struct scene_object *created = scene_selected(scene);
+        k_format(msg, sizeof(msg), "Created %s.", created ? created->name : "nothing");
         ai_reply(msg);
-    } else if (k_streq(cmd, "create empty") || k_streq(cmd, "add empty")) {
-        run_action(ACT_ADD_EMPTY);
-        o = scene_selected(scene);
-        k_format(msg, sizeof(msg), "Created %s.", o ? o->name : "nothing");
-        ai_reply(msg);
-    } else if (k_streq(cmd, "list")) {
+        return;
+    }
+    if (k_streq(verb, "list")) {
         k_format(msg, sizeof(msg), "Scene has %d objects:", scene_count(scene));
         ai_reply(msg);
         for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
             if (scene->objects[i].used) ai_reply(scene->objects[i].name);
         }
-    } else if (k_streq(cmd, "clear")) {
+        return;
+    }
+    if (k_streq(verb, "clear")) {
         chat_count = 0;
-    } else if (k_startswith(cmd, "grid ")) {
-        scene->show_grid = k_streq(cmd + 5, "on");
-        ai_reply(scene->show_grid ? "Grid shown." : "Grid hidden.");
-    } else if (k_startswith(cmd, "animate ")) {
-        scene->animate = k_streq(cmd + 8, "on");
-        ai_reply(scene->animate ? "Animation on." : "Animation paused.");
-    } else if (k_startswith(cmd, "select ")) {
-        int idx = scene_find(scene, k_skip_spaces(cmd + 7));
+        return;
+    }
+    if (k_streq(verb, "grid") || k_streq(verb, "animate") || k_streq(verb, "animation")) {
+        int on = t.count > 1 ? k_streq(t.word[1], "on") : -1;
+        if (on < 0 || (!on && !k_streq(t.word[1], "off"))) {
+            ai_reply(verb[0] == 'g' ? "Usage: grid on|off" : "Usage: animate on|off");
+        } else if (verb[0] == 'g') {
+            scene->show_grid = on;
+            ai_reply(on ? "Grid shown." : "Grid hidden.");
+        } else {
+            scene->animate = on;
+            ai_reply(on ? "Animation on." : "Animation paused.");
+        }
+        return;
+    }
+    if (word_is(verb, v_select)) {
+        int idx = t.count > 1 ? scene_find(scene, t.word[1]) : -1;
         if (idx >= 0) {
             scene->selected = idx;
             k_format(msg, sizeof(msg), "Selected %s.", scene->objects[idx].name);
@@ -335,62 +633,73 @@ static void ai_execute(const char *raw)
         } else {
             ai_reply("I can't find an object with that name. Try 'list'.");
         }
-    } else if (o == 0) {
-        ai_reply("Select an object first, or try 'help'.");
-    } else if (k_streq(cmd, "delete") || k_streq(cmd, "remove")) {
+        return;
+    }
+
+    int known = word_is(verb, v_delete) || word_is(verb, v_dup) || word_is(verb, v_move) ||
+                word_is(verb, v_scale) || word_is(verb, v_spin) || word_is(verb, v_color) ||
+                k_streq(verb, "rename");
+    if (!known) {
+        ai_reply("I don't understand that yet. Type 'help' for commands.");
+        return;
+    }
+
+    if (!k_streq(verb, "rename")) take_object_name(&t, &pos);
+    struct scene_object *o = scene_selected(scene);
+    if (o == 0) {
+        ai_reply("Select an object first (or name one), e.g. 'select cube_1'.");
+        return;
+    }
+
+    if (word_is(verb, v_delete)) {
         k_format(msg, sizeof(msg), "Deleted %s.", o->name);
         run_action(ACT_DELETE);
         ai_reply(msg);
-    } else if (k_streq(cmd, "duplicate") || k_streq(cmd, "copy")) {
+    } else if (word_is(verb, v_dup)) {
         run_action(ACT_DUPLICATE);
-        ai_reply("Duplicated the selection.");
-    } else if (k_startswith(cmd, "move ")) {
-        char axis;
-        if (parse_axis_value(cmd + 5, &axis, &value)) {
-            if (axis == 'x') o->x += value;
-            if (axis == 'y') o->y += value;
-            if (axis == 'z') o->z += value;
-            k_format(msg, sizeof(msg), "Moved %s along %c by %d.", o->name, axis, value);
-            ai_reply(msg);
-        } else {
-            ai_reply("Usage: move x|y|z <amount>");
-        }
-    } else if (k_startswith(cmd, "scale ")) {
-        if (k_parse_int(cmd + 6, &value) && value >= 5 && value <= 300) {
+        struct scene_object *copy = scene_selected(scene);
+        k_format(msg, sizeof(msg), "Duplicated as %s.", copy ? copy->name : "nothing");
+        ai_reply(msg);
+    } else if (word_is(verb, v_move)) {
+        ai_move(o, &t, pos);
+    } else if (word_is(verb, v_scale)) {
+        if (pos < t.count && token_number(t.word[pos], &value) && value >= 5 && value <= 300) {
             o->scale = value;
-            k_format(msg, sizeof(msg), "Scale set to %d.", value);
+            k_format(msg, sizeof(msg), "%s scale set to %d.", o->name, value);
             ai_reply(msg);
         } else {
-            ai_reply("Usage: scale <5..300>");
+            ai_reply("Usage: scale [name] <5..300>");
         }
-    } else if (k_startswith(cmd, "spin ")) {
-        if (k_parse_int(cmd + 5, &value) && value >= -16 && value <= 16) {
+    } else if (word_is(verb, v_spin)) {
+        if (pos < t.count && token_number(t.word[pos], &value) && value >= -16 && value <= 16) {
             o->spin = value;
-            k_format(msg, sizeof(msg), "Spin set to %d.", value);
+            k_format(msg, sizeof(msg), "%s spin set to %d.", o->name, value);
             ai_reply(msg);
         } else {
-            ai_reply("Usage: spin <-16..16>");
+            ai_reply("Usage: spin [name] <-16..16>");
         }
-    } else if (k_startswith(cmd, "color ") || k_startswith(cmd, "colour ")) {
-        const char *name = k_skip_spaces(cmd + (cmd[4] == 'r' ? 6 : 7));
+    } else if (word_is(verb, v_color)) {
         int found = 0;
-        for (int i = 0; i < PALETTE_COUNT; i++) {
-            if (k_streq(name, palette[i].name)) {
+        for (int i = 0; pos < t.count && i < PALETTE_COUNT; i++) {
+            if (k_streq(t.word[pos], palette[i].name) ||
+                (k_streq(t.word[pos], "grey") && k_streq(palette[i].name, "gray"))) {
                 o->color = palette[i].value;
                 found = 1;
             }
         }
         ai_reply(found ? "Color updated." : "Colors: blue orange green red yellow purple white gray cyan pink");
-    } else if (k_startswith(cmd, "rename ")) {
+    } else {
         /* Preserve the user's original casing for the new name. */
-        const char *name = k_skip_spaces(k_skip_spaces(raw) + 7);
-        if (*name != '\0') {
+        const char *name = k_skip_spaces(raw);
+        while (*name != '\0' && *name != ' ') name++;
+        name = k_skip_spaces(name);
+        if (*name == '\0') {
+            ai_reply("Usage: rename <new name>");
+        } else {
             k_strcpy(o->name, name, sizeof(o->name));
             k_format(msg, sizeof(msg), "Renamed to %s.", o->name);
             ai_reply(msg);
         }
-    } else {
-        ai_reply("I don't understand that yet. Type 'help' for commands.");
     }
 }
 
@@ -540,7 +849,8 @@ static void handle_tabs_click(int x, int y)
     }
     if (active_tab == 0) {
         if (rect_contains(tile_rect(0), x, y)) run_action(ACT_ADD_CUBE);
-        if (rect_contains(tile_rect(1), x, y)) run_action(ACT_ADD_EMPTY);
+        if (rect_contains(tile_rect(1), x, y)) run_action(ACT_ADD_SPHERE);
+        if (rect_contains(tile_rect(2), x, y)) run_action(ACT_ADD_EMPTY);
     } else if (active_tab == 1) {
         struct scene_object *o = scene_selected(scene);
         for (int i = 0; i < PALETTE_COUNT; i++) {
@@ -648,6 +958,7 @@ void ui_update(void)
     for (int key = input_next_key(); key != KEY_NONE; key = input_next_key()) handle_key(key);
 
     scene_animate(scene);
+    power_tick();
 }
 
 /* ---------- Drawing ---------- */
@@ -709,7 +1020,7 @@ static void draw_hierarchy(void)
         struct scene_object *o = &scene->objects[i];
         if (!o->used) continue;
         if (i == scene->selected) gfx_fill_rect(r_hier.x + 2, y, r_hier.w - 4, ROW_H, C_SELECT);
-        gfx_fill_rect(r_hier.x + 10, y + 4, 8, 8, o->kind == OBJECT_CUBE ? o->color : C_DIM);
+        gfx_fill_rect(r_hier.x + 10, y + 4, 8, 8, o->kind != OBJECT_EMPTY ? o->color : C_DIM);
         gfx_text(r_hier.x + 26, y + 4, o->name, C_TEXT);
         y += ROW_H;
     }
@@ -756,7 +1067,7 @@ static void draw_properties(void)
     }
     gfx_text(r_props.x + 10, r_props.y + HEADER_H + 10, o->name, C_ACCENT);
     gfx_text(r_props.x + r_props.w - 70, r_props.y + HEADER_H + 10,
-             o->kind == OBJECT_CUBE ? "Mesh" : "Empty", C_DIM);
+             o->kind == OBJECT_CUBE ? "Cube" : o->kind == OBJECT_SPHERE ? "Sphere" : "Empty", C_DIM);
 
     const struct mouse_state *m = input_mouse();
     for (int row = 0; row < PROP_ROWS; row++) {
@@ -846,8 +1157,9 @@ static void draw_tabs(void)
 
     if (active_tab == 0) {
         draw_tile(tile_rect(0), "Cube", rgb(70, 150, 255), rect_contains(tile_rect(0), m->x, m->y));
-        draw_tile(tile_rect(1), "Empty", rgb(90, 96, 112), rect_contains(tile_rect(1), m->x, m->y));
-        gfx_text(tile_rect(2).x + 10, tile_rect(2).y + 40, "Click a tile to add it to the scene.", C_DIM);
+        draw_tile(tile_rect(1), "Sphere", rgb(240, 120, 60), rect_contains(tile_rect(1), m->x, m->y));
+        draw_tile(tile_rect(2), "Empty", rgb(90, 96, 112), rect_contains(tile_rect(2), m->x, m->y));
+        gfx_text(tile_rect(3).x + 10, tile_rect(3).y + 40, "Click a tile to add it to the scene.", C_DIM);
     } else if (active_tab == 1) {
         for (int i = 0; i < PALETTE_COUNT; i++) {
             struct rect t = tile_rect(i);

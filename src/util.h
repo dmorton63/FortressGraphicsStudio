@@ -25,6 +25,11 @@ int k_vformat(char *buf, size_t size, const char *fmt, va_list args);
 void outb(uint16_t port, uint8_t value);
 uint8_t inb(uint16_t port);
 
+static inline void outw(uint16_t port, uint16_t value)
+{
+    __asm__ volatile("outw %0, %1" :: "a"(value), "Nd"(port));
+}
+
 void debug_string(const char *text);
 
 #endif

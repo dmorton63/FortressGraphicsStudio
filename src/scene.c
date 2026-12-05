@@ -39,15 +39,16 @@ int scene_add(struct scene *s, enum object_kind kind, uint32_t color)
         memset(o, 0, sizeof(*o));
         o->used = 1;
         o->kind = kind;
-        o->scale = kind == OBJECT_CUBE ? 80 : 40;
-        o->y = kind == OBJECT_CUBE ? -100 + o->scale : 0;
+        o->scale = kind == OBJECT_EMPTY ? 40 : 80;
+        o->y = kind == OBJECT_EMPTY ? 0 : -100 + o->scale;
         o->color = color;
         name_counter++;
         /* Spread new objects over the grid so they don't spawn inside each other. */
         o->x = ((int)(name_counter % 5) - 2) * 130;
         o->z = -180 + (int)((name_counter / 5) % 3) * 180;
         k_format(o->name, sizeof(o->name), "%s_%u",
-                 kind == OBJECT_CUBE ? "Cube" : "Empty", name_counter);
+                 kind == OBJECT_CUBE ? "Cube" : kind == OBJECT_SPHERE ? "Sphere" : "Empty",
+                 name_counter);
         s->selected = i;
         return i;
     }

@@ -9,6 +9,7 @@
 enum object_kind {
     OBJECT_CUBE,
     OBJECT_EMPTY,
+    OBJECT_SPHERE,
 };
 
 struct scene_object {
@@ -25,6 +26,7 @@ struct scene_object {
     /* Filled in by the renderer for viewport picking. */
     int screen_x;
     int screen_y;
+    int screen_r;
     int visible;
 };
 

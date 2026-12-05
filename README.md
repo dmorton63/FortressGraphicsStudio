@@ -19,7 +19,8 @@ professional Unreal/Unity-style layout:
  ---------------------------------------------------
 ```
 
-- **Menu bar** with dropdowns (new scene, duplicate/delete, create cube/empty,
+- **Menu bar** with dropdowns (new scene, restart, shut down, duplicate/delete,
+  create cube/sphere/empty,
   build, grid/animation toggles, camera reset, help)
 - **Hierarchy** – click to select objects
 - **Viewport** – software-rendered perspective scene with a grid, lit
@@ -27,9 +28,11 @@ professional Unreal/Unity-style layout:
   orbit, `+`/`-` zoom
 - **Properties** – `-`/`+` buttons for position, scale, spin and color
 - **AI Assistant** – local, offline rule-based command interpreter (click the
-  panel or press Tab to type). Try `help`, `create cube`, `move x 50`,
-  `scale 120`, `spin 4`, `color red`, `rename Hero`, `select cube_2`, `list`,
-  `grid off`
+  panel or press Tab to type). Accepts natural phrasing with optional object
+  names, commas and filler words. Try `help`, `help move`, `create a sphere`,
+  `move cube_2 left 2 spaces`, `move x 50`, `move -190, -20, 0`, `scale 120`,
+  `spin 4`, `color cube_1 red`, `rename Hero`, `select cube_2`, `list`,
+  `grid off`, `restart`, `shutdown` / `exit`
 - **Assets / Materials** tabs – click tiles to add objects or apply colors;
   Shaders, Audio and Scripts are placeholders
 
@@ -43,6 +46,8 @@ Press any key or move the mouse on the splash screen to start.
 - VMware/QEMU `vmmouse` absolute pointer when available, so the studio cursor
   tracks the host pointer exactly in QEMU/VMware; relative PS/2 is the fallback
 - Limine memmap/HHDM page allocator
+- Shutdown via VM power-off ports (QEMU, Bochs, VirtualBox) and reboot via the
+  8042 reset line (`src/power.c`); full ACPI is on the roadmap
 - USB HID implementation boundary (stub)
 
 ## Source layout
@@ -56,6 +61,8 @@ Press any key or move the mouse on the splash screen to start.
 | `src/ui.c` | Studio layout, menus, panels, AI assistant |
 | `src/input.c` | PS/2 keyboard and mouse polling |
 | `src/mm.c` | Physical page allocator |
+| `src/power.c` | Shutdown and reboot |
+| `src/serial.c` | COM1 driver and `klog()` |
 | `src/util.c` | Freestanding libc helpers and `k_format` |
 
 ## Build
@@ -99,5 +106,6 @@ Logged events:
 - 3D panel mode (studio panels as surfaces in the scene)
 - Native asset database and mesh import
 - Connect the AI Assistant to a real model
+- ACPI (FADT/DSDT `_S5`) shutdown for real hardware
 - Add webcam capture device support
 - Add voice recognition pipeline
