@@ -332,18 +332,51 @@ static void poll_ps2(void)
 
     uint8_t byte = inb(0x60);
     if ((status & 0x20) != 0) {
-        mouse_packet[mouse_packet_index++] = byte;
-        if (mouse_packet_index == 3) {
+        if (mouse_packet_index == 0) {
+            if ((byte & 0x08) == 0) {
+                return;
+            }
+            mouse_packet[0] = byte;
+            mouse_packet_index = 1;
+        } else if (mouse_packet_index == 1) {
+            mouse_packet[1] = byte;
+            mouse_packet_index = 2;
+        } else {
+            mouse_packet[2] = byte;
             mouse_packet_index = 0;
-            int dx = (int)mouse_packet[1] - ((mouse_packet[0] & 0x10) ? 256 : 0);
-            int dy = (int)mouse_packet[2] - ((mouse_packet[0] & 0x20) ? 256 : 0);
+            if ((mouse_packet[0] & 0xc0) != 0) {
+                return;
+            }
+
+            int dx = (int)mouse_packet[1] -
+                     ((mouse_packet[0] & 0x10) ? 256 : 0);
+            int dy = (int)mouse_packet[2] -
+                     ((mouse_packet[0] & 0x20) ? 256 : 0);
+
+            if (dx > 32) dx = 32;
+            if (dx < -32) dx = -32;
+            if (dy > 32) dy = 32;
+            if (dy < -32) dy = -32;
+
+            if (dx == 0 && dy == 0 &&
+                (mouse_packet[0] & 0x07) == 0) {
+                return;
+            }
             if (dx != 0 || dy != 0 || (mouse_packet[0] & 0x07) != 0) {
                 boot_requested = 1;
             }
-            if ((int)cursor_x + dx >= 0) cursor_x += dx;
-            if (cursor_x > screen_width) cursor_x = screen_width;
-            if ((int)cursor_y - dy >= 0) cursor_y -= dy;
-            if (cursor_y > screen_height) cursor_y = screen_height;
+            if (dx != 0) {
+                int nx = (int)cursor_x + dx;
+                if (nx < 0) nx = 0;
+                if (nx >= (int)screen_width) nx = (int)screen_width - 1;
+                cursor_x = (uint32_t)nx;
+            }
+            if (dy != 0) {
+                int ny = (int)cursor_y - dy;
+                if (ny < 0) ny = 0;
+                if (ny >= (int)screen_height) ny = (int)screen_height - 1;
+                cursor_y = (uint32_t)ny;
+            }
         }
     } else if (byte != 0xfa && byte != 0xff && byte != 0xee &&
                byte != 0xe0 && byte != 0xe1 && byte != 0xf0) {
@@ -416,7 +449,7 @@ void kmain(void)
         draw_cursor();
         present();
         poll_ps2();
-        for (volatile int i = 0; i < 500000; i++) __asm__ volatile("pause");
+        for (volatile int i = 0; i < 1500000; i++) __asm__ volatile("pause");
     }
 
     for (;;) {
@@ -428,6 +461,6 @@ void kmain(void)
         present();
         frame++;
         poll_ps2();
-        for (volatile int i = 0; i < 500000; i++) __asm__ volatile("pause");
+        for (volatile int i = 0; i < 1500000; i++) __asm__ volatile("pause");
     }
 }
