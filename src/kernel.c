@@ -221,15 +221,6 @@ static void present(void)
     }
 }
 
-static void pic_remap(void)
-{
-    outb(0x20, 0x11); outb(0xa0, 0x11);
-    outb(0x21, 0x20); outb(0xa1, 0x28);
-    outb(0x21, 0x04); outb(0xa1, 0x02);
-    outb(0x21, 0x01); outb(0xa1, 0x01);
-    outb(0x21, 0xfc); outb(0xa1, 0xef);
-}
-
 void isr_keyboard(void);
 void isr_mouse(void);
 void idt_install(void);
@@ -250,8 +241,33 @@ static void enable_mouse(void)
     wait_keyboard(); outb(0x60, 0x47);
     wait_keyboard(); outb(0x64, 0xd4);
     wait_keyboard(); outb(0x60, 0xf4);
-    outb(0x21, inb(0x21) & ~((1u << 1) | (1u << 2)));
-    outb(0xa1, inb(0xa1) & ~(1u << 4));
+}
+
+static void poll_ps2(void)
+{
+    uint8_t status = inb(0x64);
+    if ((status & 1) == 0) {
+        return;
+    }
+
+    uint8_t byte = inb(0x60);
+    if ((status & 0x20) != 0) {
+        mouse_packet[mouse_packet_index++] = byte;
+        if (mouse_packet_index == 3) {
+            mouse_packet_index = 0;
+            int dx = (int)mouse_packet[1] - ((mouse_packet[0] & 0x10) ? 256 : 0);
+            int dy = (int)mouse_packet[2] - ((mouse_packet[0] & 0x20) ? 256 : 0);
+            if (dx != 0 || dy != 0 || (mouse_packet[0] & 0x07) != 0) {
+                boot_requested = 1;
+            }
+            if ((int)cursor_x + dx >= 0) cursor_x += dx;
+            if (cursor_x > screen_width) cursor_x = screen_width;
+            if ((int)cursor_y - dy >= 0) cursor_y -= dy;
+            if (cursor_y > screen_height) cursor_y = screen_height;
+        }
+    } else if (byte == 0x1c || byte == 0x9c) {
+        boot_requested = 1;
+    }
 }
 
 void keyboard_handler(void)
@@ -305,13 +321,8 @@ void kmain(void)
     cursor_x = screen_width / 2;
     cursor_y = screen_height / 2;
 
-    idt_install();
-    debug_string("IDT");
-    pic_remap();
-    debug_string("PIC");
     enable_mouse();
     debug_string("MOUSE ENABLE");
-    __asm__ volatile("sti");
 
     clear(color(8, 12, 24));
     present();
@@ -326,6 +337,7 @@ void kmain(void)
         draw_cursor();
         present();
         frame++;
+        poll_ps2();
         for (volatile int i = 0; i < 500000; i++) __asm__ volatile("pause");
         __asm__ volatile("hlt");
     }
