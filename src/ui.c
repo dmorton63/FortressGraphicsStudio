@@ -4,10 +4,12 @@
 #include "mm.h"
 #include "power.h"
 #include "render3d.h"
+#include "trig.h"
 #include "serial.h"
 #include "util.h"
 
 #define MENU_H 22
+#define TOOLBAR_H 32
 #define STATUS_H 20
 #define TABS_H 160
 #define LEFT_W 230
@@ -108,7 +110,44 @@ static struct rect r_ai_input;
 static int open_menu = -1;
 static int active_tab;
 static enum focus focus;
-static int orbiting;
+enum tool {
+    TOOL_SELECT,
+    TOOL_MOVE,
+    TOOL_ROTATE,
+    TOOL_SCALE,
+    TOOL_PAINT,
+    TOOL_CAMERA,
+    TOOL_COUNT,
+};
+
+static const char *tool_names[TOOL_COUNT] = {"Select", "Move", "Rotate", "Scale", "Paint", "Camera"};
+static const char tool_keys[TOOL_COUNT] = {'q', 'w', 'e', 'r', 'p', 'c'};
+static const char *tool_hints[TOOL_COUNT] = {
+    "Select: click an object to select it, drag empty space to orbit",
+    "Move: drag an object across the ground plane (camera-relative)",
+    "Rotate: drag an object left/right to turn it",
+    "Scale: drag an object up/down to resize it",
+    "Paint: click an object to apply the paint color (pick colors in MATERIALS)",
+    "Camera: drag to orbit, +/- or arrows to zoom and orbit",
+};
+
+enum drag_mode {
+    DRAG_NONE,
+    DRAG_ORBIT,
+    DRAG_OBJECT,
+};
+
+static enum tool current_tool;
+static enum drag_mode dragging;
+static int drag_start_mouse_x;
+static int drag_start_mouse_y;
+static struct scene_object drag_start;
+static uint32_t paint_color = 0xe04848;
+
+static int playing;
+static struct scene play_snapshot;
+
+static struct rect r_toolbar;
 static int last_mouse_x;
 static int last_mouse_y;
 
@@ -175,12 +214,13 @@ static void ai_reply(const char *text)
 
 static void layout(void)
 {
-    int body_y = MENU_H;
-    int body_h = screen_h - MENU_H - TABS_H - STATUS_H;
+    int body_y = MENU_H + TOOLBAR_H;
+    int body_h = screen_h - body_y - TABS_H - STATUS_H;
     int left_top_h = body_h * 3 / 5;
     int right_top_h = body_h * 2 / 5;
 
     r_menu = (struct rect){0, 0, screen_w, MENU_H};
+    r_toolbar = (struct rect){0, MENU_H, screen_w, TOOLBAR_H};
     r_hier = (struct rect){0, body_y, LEFT_W, left_top_h};
     r_info = (struct rect){0, body_y + left_top_h, LEFT_W, body_h - left_top_h};
     r_view = (struct rect){LEFT_W, body_y, screen_w - LEFT_W - RIGHT_W, body_h};
@@ -375,8 +415,9 @@ static void run_action(enum action a)
         scene->camera_pitch = 18;
         break;
     case ACT_HELP_KEYS:
-        ai_reply("Drag in the viewport to orbit, click to select. Arrow keys orbit, "
-                 "Delete removes, Esc closes menus. Click the AI box to type.");
+        ai_reply("Tools: Q select, W move, E rotate, R scale, P paint, C camera, "
+                 "Space play/stop. Drag empty space to orbit. Arrows orbit, +/- zoom, "
+                 "Delete removes, Esc closes menus, Tab focuses the AI box.");
         break;
     }
 }
@@ -773,7 +814,7 @@ static void handle_hierarchy_click(int x, int y)
 }
 
 /* Property rows: position x/y/z, scale, spin, color. */
-#define PROP_ROWS 6
+#define PROP_ROWS 7
 static struct rect prop_minus(int row)
 {
     return (struct rect){r_props.x + r_props.w - 74, r_props.y + HEADER_H + 34 + row * 22, 22, 18};
@@ -795,12 +836,13 @@ static void adjust_property(struct scene_object *o, int row, int dir)
         if (o->scale < 10) o->scale = 10;
         if (o->scale > 300) o->scale = 300;
         break;
-    case 4:
+    case 4: o->angle = (o->angle + dir * 8) & 255; break;
+    case 5:
         o->spin += dir;
         if (o->spin < -16) o->spin = -16;
         if (o->spin > 16) o->spin = 16;
         break;
-    case 5: {
+    case 6: {
         int idx = 0;
         for (int i = 0; i < PALETTE_COUNT; i++) {
             if (palette[i].value == o->color) idx = i;
@@ -854,17 +896,152 @@ static void handle_tabs_click(int x, int y)
     } else if (active_tab == 1) {
         struct scene_object *o = scene_selected(scene);
         for (int i = 0; i < PALETTE_COUNT; i++) {
-            if (rect_contains(tile_rect(i), x, y) && o != 0) {
+            if (!rect_contains(tile_rect(i), x, y)) continue;
+            paint_color = palette[i].value;
+            klog("UI paint color %s", palette[i].name);
+            if (o != 0 && current_tool != TOOL_PAINT) {
                 o->color = palette[i].value;
                 set_status("Material applied");
+            } else {
+                set_status("Paint color set - click objects to paint");
             }
         }
+    }
+}
+
+/* ---------- Toolbar ---------- */
+
+#define TOOL_BUTTON_W 92
+#define PLAY_INDEX TOOL_COUNT
+
+static struct rect tool_rect(int i)
+{
+    int gap = i >= PLAY_INDEX ? 24 : 0;
+    return (struct rect){r_toolbar.x + 8 + i * (TOOL_BUTTON_W + 4) + gap, r_toolbar.y + 4,
+                         TOOL_BUTTON_W, TOOLBAR_H - 8};
+}
+
+static struct rect paint_swatch_rect(void)
+{
+    struct rect play = tool_rect(PLAY_INDEX);
+    return (struct rect){play.x + play.w + 24, r_toolbar.y + 6, 20, TOOLBAR_H - 12};
+}
+
+static void set_tool(enum tool t)
+{
+    current_tool = t;
+    dragging = DRAG_NONE;
+    set_status(tool_hints[t]);
+    klog("UI tool %s", tool_names[t]);
+}
+
+static void toggle_play(void)
+{
+    if (!playing) {
+        memcpy(&play_snapshot, scene, sizeof(play_snapshot));
+        scene->animate = 1;
+        playing = 1;
+        set_status("PLAYING - press Stop (or Space) to restore the edited scene");
+        klog("UI play");
+    } else {
+        /* Keep the live camera, restore everything the simulation touched. */
+        int yaw = scene->camera_yaw;
+        int pitch = scene->camera_pitch;
+        int distance = scene->camera_distance;
+        memcpy(scene, &play_snapshot, sizeof(*scene));
+        scene->camera_yaw = yaw;
+        scene->camera_pitch = pitch;
+        scene->camera_distance = distance;
+        playing = 0;
+        set_status("Stopped - scene restored");
+        klog("UI stop");
+    }
+    dragging = DRAG_NONE;
+}
+
+static void handle_toolbar_click(int x, int y)
+{
+    for (int i = 0; i < TOOL_COUNT; i++) {
+        if (rect_contains(tool_rect(i), x, y)) set_tool((enum tool)i);
+    }
+    if (rect_contains(tool_rect(PLAY_INDEX), x, y)) toggle_play();
+    if (rect_contains(paint_swatch_rect(), x, y)) {
+        int idx = 0;
+        for (int i = 0; i < PALETTE_COUNT; i++) {
+            if (palette[i].value == paint_color) idx = i;
+        }
+        paint_color = palette[(idx + 1) % PALETTE_COUNT].value;
+        klog("UI paint color %s", palette[(idx + 1) % PALETTE_COUNT].name);
+    }
+}
+
+static void begin_orbit(int x, int y)
+{
+    dragging = DRAG_ORBIT;
+    last_mouse_x = x;
+    last_mouse_y = y;
+}
+
+static void handle_viewport_press(int x, int y)
+{
+    if (current_tool == TOOL_CAMERA) {
+        begin_orbit(x, y);
+        return;
+    }
+    int picked = render_pick(scene, x, y);
+    klog("UI viewport pick -> %d (tool %s)", picked, tool_names[current_tool]);
+    if (picked < 0) {
+        if (current_tool != TOOL_PAINT) begin_orbit(x, y);
+        return;
+    }
+    scene->selected = picked;
+    struct scene_object *o = &scene->objects[picked];
+
+    if (current_tool == TOOL_PAINT) {
+        o->color = paint_color;
+        set_status("Painted");
+    } else if (current_tool != TOOL_SELECT) {
+        dragging = DRAG_OBJECT;
+        drag_start_mouse_x = x;
+        drag_start_mouse_y = y;
+        drag_start = *o;
+    }
+}
+
+static void update_object_drag(const struct mouse_state *m)
+{
+    struct scene_object *o = scene_selected(scene);
+    if (o == 0) {
+        dragging = DRAG_NONE;
+        return;
+    }
+    int dx = m->x - drag_start_mouse_x;
+    int dy = m->y - drag_start_mouse_y;
+
+    if (current_tool == TOOL_MOVE) {
+        /* Convert screen drag to world units on the ground plane at the camera's yaw. */
+        int units_x = dx * scene->camera_distance / r_view.h;
+        int units_y = dy * scene->camera_distance / r_view.h;
+        int ys = isin(scene->camera_yaw);
+        int yc = icos(scene->camera_yaw);
+        o->x = drag_start.x + (units_x * yc - units_y * ys) / 1024;
+        o->z = drag_start.z + (-units_x * ys - units_y * yc) / 1024;
+    } else if (current_tool == TOOL_ROTATE) {
+        o->angle = (drag_start.angle + dx) & 255;
+    } else if (current_tool == TOOL_SCALE) {
+        int scale = drag_start.scale - dy / 2;
+        if (scale < 5) scale = 5;
+        if (scale > 300) scale = 300;
+        o->scale = scale;
+        /* Keep meshes resting on the same base while scaling. */
+        if (o->kind != OBJECT_EMPTY) o->y = drag_start.y + (scale - drag_start.scale);
     }
 }
 
 static const char *region_name(int x, int y)
 {
     if (rect_contains(r_menu, x, y)) return "menu-bar";
+    if (rect_contains(r_toolbar, x, y)) return "toolbar";
     if (rect_contains(r_hier, x, y)) return "hierarchy";
     if (rect_contains(r_info, x, y)) return "scene-info";
     if (rect_contains(r_view, x, y)) return "viewport";
@@ -884,13 +1061,10 @@ static void handle_click(int x, int y)
     focus = FOCUS_NONE;
     if (rect_contains(r_hier, x, y)) {
         handle_hierarchy_click(x, y);
+    } else if (rect_contains(r_toolbar, x, y)) {
+        handle_toolbar_click(x, y);
     } else if (rect_contains(r_view, x, y)) {
-        orbiting = 1;
-        last_mouse_x = x;
-        last_mouse_y = y;
-        int picked = render_pick(scene, x, y);
-        klog("UI viewport pick -> %d", picked);
-        if (picked >= 0) scene->selected = picked;
+        handle_viewport_press(x, y);
     } else if (rect_contains(r_props, x, y)) {
         handle_props_click(x, y);
     } else if (rect_contains(r_ai, x, y)) {
@@ -935,7 +1109,12 @@ static void handle_key(int key)
     case '+': case '=': if (scene->camera_distance > 250) scene->camera_distance -= 40; break;
     case '-': if (scene->camera_distance < 1600) scene->camera_distance += 40; break;
     case KEY_F1: run_action(ACT_HELP_KEYS); break;
-    default: break;
+    case ' ': toggle_play(); break;
+    default:
+        for (int i = 0; i < TOOL_COUNT; i++) {
+            if (key == tool_keys[i] || key == tool_keys[i] - 32) set_tool((enum tool)i);
+        }
+        break;
     }
 }
 
@@ -944,8 +1123,9 @@ void ui_update(void)
     const struct mouse_state *m = input_mouse();
 
     if (m->left_pressed) handle_click(m->x, m->y);
-    if (!m->left) orbiting = 0;
-    if (orbiting && (m->x != last_mouse_x || m->y != last_mouse_y)) {
+    if (!m->left) dragging = DRAG_NONE;
+    if (dragging == DRAG_OBJECT) update_object_drag(m);
+    if (dragging == DRAG_ORBIT && (m->x != last_mouse_x || m->y != last_mouse_y)) {
         scene->camera_yaw = (scene->camera_yaw + (m->x - last_mouse_x) / 2) & 255;
         int pitch = scene->camera_pitch + (m->y - last_mouse_y) / 2;
         if (pitch > 60) pitch = 60;
@@ -1012,6 +1192,81 @@ static void draw_dropdown(void)
     }
 }
 
+static void draw_tool_icon(int index, int x, int y, uint32_t c)
+{
+    switch (index) {
+    case TOOL_SELECT:
+        for (int i = 0; i < 10; i++) gfx_hline(x + 2, x + 2 + i * 6 / 10, y + i, c);
+        gfx_line(x + 4, y + 7, x + 7, y + 12, c);
+        break;
+    case TOOL_MOVE:
+        gfx_line(x + 6, y, x + 6, y + 12, c);
+        gfx_line(x, y + 6, x + 12, y + 6, c);
+        gfx_line(x + 6, y, x + 4, y + 2, c); gfx_line(x + 6, y, x + 8, y + 2, c);
+        gfx_line(x + 6, y + 12, x + 4, y + 10, c); gfx_line(x + 6, y + 12, x + 8, y + 10, c);
+        gfx_line(x, y + 6, x + 2, y + 4, c); gfx_line(x, y + 6, x + 2, y + 8, c);
+        gfx_line(x + 12, y + 6, x + 10, y + 4, c); gfx_line(x + 12, y + 6, x + 10, y + 8, c);
+        break;
+    case TOOL_ROTATE:
+        for (int a = 16; a < 224; a += 16) {
+            gfx_line(x + 6 + icos(a) * 6 / 1024, y + 6 + isin(a) * 6 / 1024,
+                     x + 6 + icos(a + 16) * 6 / 1024, y + 6 + isin(a + 16) * 6 / 1024, c);
+        }
+        gfx_line(x + 12, y + 6, x + 10, y + 3, c);
+        gfx_line(x + 12, y + 6, x + 13, y + 3, c);
+        break;
+    case TOOL_SCALE:
+        gfx_rect(x, y + 5, 7, 7, c);
+        gfx_line(x + 4, y + 8, x + 12, y, c);
+        gfx_line(x + 12, y, x + 8, y, c);
+        gfx_line(x + 12, y, x + 12, y + 4, c);
+        break;
+    case TOOL_PAINT:
+        gfx_fill_rect(x + 2, y, 8, 6, c);
+        gfx_fill_rect(x + 5, y + 6, 2, 6, c);
+        break;
+    case TOOL_CAMERA:
+        gfx_rect(x, y + 3, 10, 8, c);
+        gfx_line(x + 10, y + 7, x + 13, y + 4, c);
+        gfx_line(x + 10, y + 7, x + 13, y + 10, c);
+        gfx_line(x + 13, y + 4, x + 13, y + 10, c);
+        break;
+    default:
+        if (playing) {
+            gfx_fill_rect(x + 1, y + 1, 10, 10, rgb(240, 80, 80));
+        } else {
+            for (int i = 0; i <= 6; i++) gfx_line(x + 2 + i, y + i, x + 2 + i, y + 12 - i, rgb(90, 220, 120));
+        }
+        break;
+    }
+}
+
+static void draw_toolbar(void)
+{
+    const struct mouse_state *m = input_mouse();
+    gfx_fill_rect(r_toolbar.x, r_toolbar.y, r_toolbar.w, r_toolbar.h, rgb(28, 30, 38));
+    for (int i = 0; i <= PLAY_INDEX; i++) {
+        struct rect b = tool_rect(i);
+        int active = i < TOOL_COUNT ? (int)current_tool == i : playing;
+        int hot = rect_contains(b, m->x, m->y);
+        uint32_t bg = active ? (i == PLAY_INDEX ? rgb(110, 40, 40) : C_SELECT) : hot ? C_HOVER : C_HEADER;
+        gfx_fill_rect(b.x, b.y, b.w, b.h, bg);
+        gfx_rect(b.x, b.y, b.w, b.h, active ? C_ACCENT : C_BORDER);
+        draw_tool_icon(i, b.x + 8, b.y + (b.h - 13) / 2, active ? C_ACCENT : C_TEXT);
+        const char *label = i < TOOL_COUNT ? tool_names[i] : (playing ? "Stop" : "Play");
+        gfx_text(b.x + 28, b.y + (b.h - 8) / 2, label, C_TEXT);
+        if (i < TOOL_COUNT) {
+            char key[2] = {(char)(tool_keys[i] - 32), 0};
+            gfx_text(b.x + b.w - 12, b.y + (b.h - 8) / 2, key, C_DIM);
+        }
+    }
+    struct rect sw = paint_swatch_rect();
+    gfx_fill_rect(sw.x, sw.y, sw.w, sw.h, paint_color);
+    gfx_rect(sw.x, sw.y, sw.w, sw.h, C_BORDER);
+    gfx_text(sw.x + sw.w + 8, r_toolbar.y + (TOOLBAR_H - 8) / 2, "Paint color", C_DIM);
+    gfx_hline(0, screen_w - 1, r_toolbar.y + r_toolbar.h - 1, C_BORDER);
+}
+
 static void draw_hierarchy(void)
 {
     draw_panel(r_hier, "HIERARCHY");
@@ -1049,15 +1304,26 @@ static void draw_viewport(void)
 
     gfx_fill_rect(r_view.x, r_view.y, r_view.w, HEADER_H, rgb(30, 33, 42));
     gfx_text(r_view.x + 8, r_view.y + 6, "VIEWPORT  Perspective | Software Rasterizer", C_TEXT);
-    gfx_text(r_view.x + 8, r_view.y + r_view.h - 14,
-             "Drag: orbit   Click: select   Arrows: orbit   +/-: zoom", C_DIM);
-    gfx_rect(r_view.x, r_view.y, r_view.w, r_view.h, C_BORDER);
+    char mode[32];
+    k_format(mode, sizeof(mode), "%s TOOL", tool_names[current_tool]);
+    gfx_text(r_view.x + r_view.w - gfx_text_width(mode) - 10, r_view.y + 6, mode, C_ACCENT);
+    gfx_text(r_view.x + 8, r_view.y + r_view.h - 14, tool_hints[current_tool], C_DIM);
+    if (playing) {
+        const char *label = "PLAYING";
+        gfx_text_scaled(r_view.x + (r_view.w - gfx_text_width(label) * 2) / 2, r_view.y + HEADER_H + 8,
+                        label, rgb(240, 90, 90), 2);
+        for (int i = 0; i < 3; i++) {
+            gfx_rect(r_view.x + i, r_view.y + i, r_view.w - 2 * i, r_view.h - 2 * i, rgb(220, 60, 60));
+        }
+    } else {
+        gfx_rect(r_view.x, r_view.y, r_view.w, r_view.h, C_BORDER);
+    }
 }
 
 static void draw_properties(void)
 {
     static const char *labels[PROP_ROWS] = {"Position X", "Position Y", "Position Z",
-                                            "Scale", "Spin", "Color"};
+                                            "Scale", "Rotation", "Spin", "Color"};
     char value[32];
     draw_panel(r_props, "PROPERTIES");
     struct scene_object *o = scene_selected(scene);
@@ -1080,11 +1346,12 @@ static void draw_properties(void)
         case 1: v = o->y; break;
         case 2: v = o->z; break;
         case 3: v = o->scale; break;
-        case 4: v = o->spin; break;
+        case 4: v = o->angle * 360 / 256; break;
+        case 5: v = o->spin; break;
         default: break;
         }
         gfx_text(r_props.x + 10, minus.y + 5, labels[row], C_DIM);
-        if (row == 5) {
+        if (row == 6) {
             gfx_fill_rect(r_props.x + 120, minus.y + 2, 60, 14, o->color);
             gfx_rect(r_props.x + 120, minus.y + 2, 60, 14, C_BORDER);
         } else {
@@ -1217,6 +1484,7 @@ void ui_draw(void)
     draw_ai();
     draw_tabs();
     draw_status();
+    draw_toolbar();
     draw_menu_bar();
     draw_dropdown();
     draw_cursor();

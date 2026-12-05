@@ -299,16 +299,22 @@ void render_scene(struct scene *s, struct rect viewport)
 
 int render_pick(const struct scene *s, int x, int y)
 {
+    /* Hit test against each object's projected bounds (cube corners reach ~1.7x the
+     * half-size); among overlapping hits prefer the one closest to its own centre. */
     int best = -1;
-    int best_dist = 60 * 60;
+    long best_score = 0;
     for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
         const struct scene_object *o = &s->objects[i];
         if (!o->used || !o->visible) continue;
-        int dx = o->screen_x - x;
-        int dy = o->screen_y - y;
-        int d = dx * dx + dy * dy;
-        if (d < best_dist) {
-            best_dist = d;
+        int r = o->kind == OBJECT_CUBE ? o->screen_r * 3 / 2 : o->screen_r + 4;
+        if (r < 20) r = 20;
+        long dx = o->screen_x - x;
+        long dy = o->screen_y - y;
+        long d = dx * dx + dy * dy;
+        if (d > (long)r * r) continue;
+        long score = d * 1024 / ((long)r * r);
+        if (best < 0 || score < best_score) {
+            best_score = score;
             best = i;
         }
     }

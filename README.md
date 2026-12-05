@@ -10,6 +10,7 @@ professional Unreal/Unity-style layout:
 ```
  ---------------------------------------------------
 | FILE EDIT CREATE AI BUILD SETTINGS HELP           |
+| [Select][Move][Rotate][Scale][Paint][Camera][Play]|
  ---------------------------------------------------
 |HIERARCHY |                 | PROPERTIES           |
 |----------|    VIEWPORT     |----------------------|
@@ -22,11 +23,17 @@ professional Unreal/Unity-style layout:
 - **Menu bar** with dropdowns (new scene, restart, shut down, duplicate/delete,
   create cube/sphere/empty,
   build, grid/animation toggles, camera reset, help)
+- **Toolbar** – Select `Q`, Move `W`, Rotate `E`, Scale `R`, Paint `P`,
+  Camera `C`, Play/Stop `Space`. Drag an object with Move (ground plane,
+  camera-relative), Rotate (left/right) or Scale (up/down; stays on the grid).
+  Paint applies the toolbar paint color (click the swatch or a MATERIALS tile
+  to change it). Camera always orbits; with other tools, dragging empty space
+  orbits. Play animates the scene and Stop restores the edited state.
 - **Hierarchy** – click to select objects
 - **Viewport** – software-rendered perspective scene with a grid, lit
-  back-face-culled cubes and painter sorting. Drag to orbit, click to pick, arrows
-  orbit, `+`/`-` zoom
-- **Properties** – `-`/`+` buttons for position, scale, spin and color
+  back-face-culled cubes and painter sorting. Picking uses each object's
+  projected size; arrows orbit, `+`/`-` zoom
+- **Properties** – `-`/`+` buttons for position, scale, rotation, spin and color
 - **AI Assistant** – local, offline rule-based command interpreter (click the
   panel or press Tab to type). Accepts natural phrasing with optional object
   names, commas and filler words. Try `help`, `help move`, `create a sphere`,
