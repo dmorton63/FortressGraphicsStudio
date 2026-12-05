@@ -7,7 +7,8 @@ A small x86-64 software-rendered operating system built on the Limine protocol.
 - Limine higher-half kernel entry
 - 32-bit software framebuffer
 - Double-buffered pixel output
-- Rotating wireframe 3D cube
+- Perspective 3D cube with rotating pitch and yaw
+- Filled, depth-sorted faces and colored edges
 - PS/2 keyboard and mouse input
 - USB HID implementation boundary
 - Limine memmap/HHDM page allocator

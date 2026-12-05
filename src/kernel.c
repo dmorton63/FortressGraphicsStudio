@@ -166,6 +166,36 @@ static void line(int x0, int y0, int x1, int y1, uint32_t c)
     }
 }
 
+static void fill_quad(int points[4][2], uint32_t c)
+{
+    int min_y = points[0][1];
+    int max_y = points[0][1];
+    for (int i = 1; i < 4; i++) {
+        if (points[i][1] < min_y) min_y = points[i][1];
+        if (points[i][1] > max_y) max_y = points[i][1];
+    }
+
+    for (int y = min_y; y <= max_y; y++) {
+        int left = 32767;
+        int right = -32768;
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) & 3;
+            int y1 = points[i][1];
+            int y2 = points[j][1];
+            if (y1 == y2) continue;
+            if ((y >= y1 && y < y2) || (y >= y2 && y < y1)) {
+                int x = points[i][0] +
+                    ((y - y1) * (points[j][0] - points[i][0])) / (y2 - y1);
+                if (x < left) left = x;
+                if (x > right) right = x;
+            }
+        }
+        if (left <= right) {
+            for (int x = left; x <= right; x++) set_pixel(x, y, c);
+        }
+    }
+}
+
 static void draw_cube(int cx, int cy, int size, int yaw)
 {
     int vertices[8][3] = {
@@ -173,20 +203,30 @@ static void draw_cube(int cx, int cy, int size, int yaw)
         {-1,-1,1},  {1,-1,1},  {1,1,1},  {-1,1,1}
     };
     int projected[8][2];
+    int depth[8];
 
     int sin_table[] = {0, 38, 71, 92, 100, 92, 71, 38, 0,-38,-71,-92,-100,-92,-71,-38};
     int cos_table[] = {100,92,71,38,0,-38,-71,-92,-100,-92,-71,-38,0,38,71,92};
-    int s = sin_table[yaw & 15];
-    int c = cos_table[yaw & 15];
+    int sy = sin_table[yaw & 15];
+    int cyaw = cos_table[yaw & 15];
+    int pitch = (yaw >> 1) & 15;
+    int sp = sin_table[pitch];
+    int cp = cos_table[pitch];
+    int camera = 6 * size;
 
     for (int i = 0; i < 8; i++) {
         int x = vertices[i][0] * size;
         int y = vertices[i][1] * size;
-        int z = vertices[i][2] * size + size * 4;
-        int rx = (x * c - z * s) / 100;
-        int rz = (x * s + z * c) / 100;
-        projected[i][0] = cx + (rx * 3) / (rz / size + 7);
-        projected[i][1] = cy + (y * 3) / (rz / size + 7);
+        int z = vertices[i][2] * size;
+        int yp = (y * cp - z * sp) / 100;
+        int zp = (y * sp + z * cp) / 100;
+        int rx = (x * cyaw + zp * sy) / 100;
+        int rz = (-x * sy + zp * cyaw) / 100;
+        int denominator = camera + rz;
+        if (denominator < 1) denominator = 1;
+        projected[i][0] = cx + (rx * 7) / (denominator / size);
+        projected[i][1] = cy + (yp * 7) / (denominator / size);
+        depth[i] = rz;
     }
 
     static const int edges[12][2] = {
@@ -194,10 +234,45 @@ static void draw_cube(int cx, int cy, int size, int yaw)
         {4,5},{5,6},{6,7},{7,4},
         {0,4},{1,5},{2,6},{3,7}
     };
+    static const int faces[6][4] = {
+        {0,3,2,1}, {4,5,6,7}, {0,1,5,4},
+        {3,7,6,2}, {0,4,7,3}, {1,2,6,5}
+    };
+    static const uint32_t face_colors[6] = {
+        0x00000000, 0x001e3a5f, 0x003b6ea5,
+        0x00603090, 0x00284f7a, 0x004f2d82
+    };
+    int face_depth[6];
+    int face_order[6] = {0,1,2,3,4,5};
+    for (int i = 0; i < 6; i++) {
+        face_depth[i] = (depth[faces[i][0]] + depth[faces[i][1]] +
+                         depth[faces[i][2]] + depth[faces[i][3]]) / 4;
+    }
+    for (int i = 0; i < 6; i++) {
+        for (int j = i + 1; j < 6; j++) {
+            if (face_depth[face_order[j]] < face_depth[face_order[i]]) {
+                int tmp = face_order[i];
+                face_order[i] = face_order[j];
+                face_order[j] = tmp;
+            }
+        }
+    }
+    for (int i = 0; i < 6; i++) {
+        int face = face_order[i];
+        int points[4][2];
+        for (int j = 0; j < 4; j++) {
+            points[j][0] = projected[faces[face][j]][0];
+            points[j][1] = projected[faces[face][j]][1];
+        }
+        fill_quad(points, face_colors[face]);
+    }
+
     for (int i = 0; i < 12; i++) {
+        uint32_t edge_color = i < 4 ? color(120, 210, 255)
+                                     : color(210, 150, 255);
         line(projected[edges[i][0]][0], projected[edges[i][0]][1],
              projected[edges[i][1]][0], projected[edges[i][1]][1],
-             i < 4 ? color(80, 180, 255) : color(180, 100, 255));
+             edge_color);
     }
 }
 
@@ -331,6 +406,15 @@ void kmain(void)
     int frame = 0;
     while (!boot_requested) {
         clear(color(8, 12, 24));
+        draw_cursor();
+        present();
+        poll_ps2();
+        for (volatile int i = 0; i < 500000; i++) __asm__ volatile("pause");
+        __asm__ volatile("hlt");
+    }
+
+    for (;;) {
+        clear(color(8, 12, 24));
         draw_cube((int)screen_width / 2, (int)screen_height / 2,
                   screen_width < screen_height ? (int)screen_width / 8 : (int)screen_height / 8,
                   frame);
@@ -341,11 +425,4 @@ void kmain(void)
         for (volatile int i = 0; i < 500000; i++) __asm__ volatile("pause");
         __asm__ volatile("hlt");
     }
-
-    clear(color(20, 40, 20));
-    draw_cube((int)screen_width / 2, (int)screen_height / 2,
-              screen_width < screen_height ? (int)screen_width / 7 : (int)screen_height / 7, 2);
-    present();
-
-    for (;;) __asm__ volatile("hlt");
 }
