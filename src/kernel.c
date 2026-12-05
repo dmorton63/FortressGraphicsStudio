@@ -19,11 +19,16 @@ __attribute__((used, section(".limine_requests")))
 static volatile struct limine_hhdm_request hhdm_request = {
     .id = LIMINE_HHDM_REQUEST_ID
 };
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_module_request module_request = {
+    .id = LIMINE_MODULE_REQUEST_ID
+};
 __attribute__((used, section(".limine_requests_end_marker")))
 static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
 
 #include "gfx.h"
 #include "input.h"
+#include "mesh.h"
 #include "mm.h"
 #include "scene.h"
 #include "serial.h"
@@ -78,6 +83,39 @@ static void draw_splash(unsigned int frame)
              cx + isin(a) * r / 1024, cy - icos(a) * r / 1024, rgb(120, 200, 255));
 }
 
+/* Loads every *.obj boot module as a mesh; the module string (or file name) names it. */
+static void load_mesh_modules(void)
+{
+    if (module_request.response == NULL) {
+        klog("MODULES none");
+        return;
+    }
+    uint64_t count = module_request.response->module_count;
+    klog("MODULES %u", (unsigned int)count);
+    for (uint64_t i = 0; i < count; i++) {
+        struct limine_file *file = module_request.response->modules[i];
+        const char *path = file->path;
+        const char *base = path;
+        for (const char *p = path; *p != '\0'; p++) {
+            if (*p == '/') base = p + 1;
+        }
+        size_t len = k_strlen(base);
+        if (len < 5 || !k_streq(base + len - 4, ".obj")) {
+            klog("MODULE %s skipped (not .obj)", path);
+            continue;
+        }
+        char name[MESH_NAME_LEN];
+        if (file->string != NULL && file->string[0] != '\0') {
+            k_strcpy(name, file->string, sizeof(name));
+        } else {
+            size_t n = len - 4 < sizeof(name) - 1 ? len - 4 : sizeof(name) - 1;
+            for (size_t k = 0; k < n; k++) name[k] = k_tolower(base[k]);
+            name[n] = '\0';
+        }
+        mesh_load_obj(name, (const char *)file->address, (size_t)file->size);
+    }
+}
+
 void kmain(void)
 {
     serial_init();
@@ -113,6 +151,7 @@ void kmain(void)
     while (input_next_key() != KEY_NONE) {}
     input_end_frame();
 
+    load_mesh_modules();
     scene_reset(&studio_scene);
     ui_init(&studio_scene);
     debug_string("STUDIO");

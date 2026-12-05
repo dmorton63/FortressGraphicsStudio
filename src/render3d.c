@@ -1,11 +1,14 @@
 #include "render3d.h"
+#include "mesh.h"
 #include "trig.h"
 
 #define NEAR_Z 30
-#define GRID_Y (-100)
 #define SPHERE_LAT 8
 #define SPHERE_LON 16
-#define MAX_FACES (SCENE_MAX_OBJECTS * SPHERE_LAT * SPHERE_LON)
+#define MAX_FACES 8192
+#define MAX_LIGHTS 8
+#define RING_STEPS 32
+#define GIZMO_PIXELS 90
 
 struct camera {
     int ys, yc;
@@ -13,6 +16,7 @@ struct camera {
     int distance;
     int focal;
     int cx, cy;
+    struct rect viewport;
 };
 
 struct view_point {
@@ -26,7 +30,33 @@ struct face {
     int outline;
 };
 
+/* A light as seen from one surface point: direction (normalized to 1024) and RGB
+ * strength where 1024 is a full-intensity white light. */
+struct light_hit {
+    int l[3];
+    int rgb[3];
+};
+
+struct light {
+    struct view_point pos;
+    int rgb[3];
+};
+
+struct xform {
+    int s[3];
+    int yaw, pitch, roll;
+    int t[3];
+};
+
 static struct face faces[MAX_FACES];
+static uint16_t order[MAX_FACES];
+static struct view_point mesh_view[MESH_MAX_VERTICES];
+
+static struct light lights[MAX_LIGHTS];
+static int light_count;
+
+static struct camera last_camera;
+static int have_camera;
 
 static const int cube_vertices[8][3] = {
     {-1, -1, -1}, {1, -1, -1}, {1, 1, -1}, {-1, 1, -1},
@@ -38,9 +68,101 @@ static const int cube_faces[6][4] = {
     {1, 2, 6, 5}, {3, 7, 6, 2}, {0, 1, 5, 4},
 };
 
-static const int cube_normals[6][3] = {
-    {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0},
+static const int cube_edges[12][2] = {
+    {0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6},
+    {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7},
 };
+
+/* ---------- Math ---------- */
+
+static uint64_t isqrt64(uint64_t v)
+{
+    uint64_t r = 0;
+    uint64_t bit = (uint64_t)1 << 62;
+    while (bit > v) bit >>= 2;
+    while (bit != 0) {
+        if (v >= r + bit) {
+            v -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return r;
+}
+
+/* Normalizes to length 1024; returns the original length. */
+static int normalize3(int64_t x, int64_t y, int64_t z, int out[3])
+{
+    int shift = 0;
+    while (x > (1 << 24) || x < -(1 << 24) || y > (1 << 24) || y < -(1 << 24) ||
+           z > (1 << 24) || z < -(1 << 24)) {
+        x /= 16;
+        y /= 16;
+        z /= 16;
+        shift += 4;
+    }
+    int64_t len = (int64_t)isqrt64((uint64_t)(x * x + y * y + z * z));
+    if (len == 0) {
+        out[0] = 0;
+        out[1] = 0;
+        out[2] = -1024;
+        return 0;
+    }
+    out[0] = (int)(x * 1024 / len);
+    out[1] = (int)(y * 1024 / len);
+    out[2] = (int)(z * 1024 / len);
+    return (int)(len << shift);
+}
+
+static int dot3(const int a[3], const int b[3])
+{
+    return (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / 1024;
+}
+
+/* Rotates by roll (Z), then pitch (X), then yaw (Y); 256 angle units per turn. */
+static void rotate_vec(int v[3], int yaw, int pitch, int roll)
+{
+    int x = v[0], y = v[1], z = v[2];
+    if (roll & 255) {
+        int c = icos(roll), s = isin(roll);
+        int nx = (x * c - y * s) / 1024;
+        y = (x * s + y * c) / 1024;
+        x = nx;
+    }
+    if (pitch & 255) {
+        int c = icos(pitch), s = isin(pitch);
+        int ny = (y * c - z * s) / 1024;
+        z = (y * s + z * c) / 1024;
+        y = ny;
+    }
+    if (yaw & 255) {
+        int c = icos(yaw), s = isin(yaw);
+        int nx = (x * c - z * s) / 1024;
+        z = (x * s + z * c) / 1024;
+        x = nx;
+    }
+    v[0] = x;
+    v[1] = y;
+    v[2] = z;
+}
+
+/* ---------- Camera ---------- */
+
+static void camera_init(struct camera *c, int yaw, int pitch, int distance, int focal,
+                        struct rect viewport)
+{
+    c->ys = isin(yaw);
+    c->yc = icos(yaw);
+    c->ps = isin(pitch);
+    c->pc = icos(pitch);
+    c->distance = distance;
+    c->focal = focal;
+    c->cx = viewport.x + viewport.w / 2;
+    c->cy = viewport.y + viewport.h / 2;
+    c->viewport = viewport;
+}
 
 /* World space -> camera space (orbit: yaw around Y, then pitch around X). */
 static struct view_point to_view(const struct camera *c, int x, int y, int z)
@@ -60,6 +182,11 @@ static int project(const struct camera *c, struct view_point v, int *sx, int *sy
     *sx = c->cx + v.x * c->focal / v.z;
     *sy = c->cy - v.y * c->focal / v.z;
     return 1;
+}
+
+static int project_world(const struct camera *c, int x, int y, int z, int *sx, int *sy)
+{
+    return project(c, to_view(c, x, y, z), sx, sy);
 }
 
 static void draw_world_line(const struct camera *c, int x0, int y0, int z0,
@@ -95,172 +222,361 @@ static void draw_grid(const struct camera *c)
     }
 }
 
-static void draw_empty(const struct camera *c, struct scene_object *o, int selected)
+/* ---------- Object transform ---------- */
+
+static void xform_init(struct xform *t, const struct scene_object *o)
 {
-    int s = o->scale;
-    uint32_t boost = selected ? 1 : 0;
-    draw_world_line(c, o->x, o->y, o->z, o->x + s, o->y, o->z,
-                    boost ? rgb(255, 120, 120) : rgb(220, 70, 70));
-    draw_world_line(c, o->x, o->y, o->z, o->x, o->y + s, o->z,
-                    boost ? rgb(140, 255, 140) : rgb(70, 200, 90));
-    draw_world_line(c, o->x, o->y, o->z, o->x, o->y, o->z + s,
-                    boost ? rgb(140, 170, 255) : rgb(80, 120, 230));
+    for (int a = 0; a < 3; a++) t->s[a] = o->scale * o->stretch[a] / 100;
+    t->yaw = o->angle;
+    t->pitch = o->pitch;
+    t->roll = o->roll;
+    t->t[0] = o->x;
+    t->t[1] = o->y;
+    t->t[2] = o->z;
 }
 
-/* Light from upper-left-front; normal components are scaled by 1024. */
-static int light_intensity(int nx, int ny, int nz)
+/* Local coordinates are unit-object space scaled by 1024 (a unit cube is +/-1024). */
+static void xform_world(const struct xform *t, int lx, int ly, int lz, int out[3])
 {
-    int light = (nx * -5 + ny * 8 + nz * -6) / 11;
-    return 90 + (light > 0 ? light * 166 / 1024 : 0);
+    out[0] = lx * t->s[0] / 1024;
+    out[1] = ly * t->s[1] / 1024;
+    out[2] = lz * t->s[2] / 1024;
+    rotate_vec(out, t->yaw, t->pitch, t->roll);
+    out[0] += t->t[0];
+    out[1] += t->t[1];
+    out[2] += t->t[2];
 }
 
-static int collect_cube(const struct camera *c, struct scene_object *o, int selected,
-                        int count)
+static struct view_point xform_view(const struct camera *c, const struct xform *t,
+                                    int lx, int ly, int lz)
 {
-    int as = isin(o->angle);
-    int ac = icos(o->angle);
-    struct view_point view[8];
-    int screen[8][2];
-    int on_screen[8];
+    int w[3];
+    xform_world(t, lx, ly, lz, w);
+    return to_view(c, w[0], w[1], w[2]);
+}
 
-    for (int i = 0; i < 8; i++) {
-        int lx = cube_vertices[i][0] * o->scale;
-        int ly = cube_vertices[i][1] * o->scale;
-        int lz = cube_vertices[i][2] * o->scale;
-        int wx = (lx * ac - lz * as) / 1024 + o->x;
-        int wz = (lx * as + lz * ac) / 1024 + o->z;
-        view[i] = to_view(c, wx, ly + o->y, wz);
-        on_screen[i] = project(c, view[i], &screen[i][0], &screen[i][1]);
+/* ---------- Shading ---------- */
+
+static int pow_fixed(int base, int e)
+{
+    int result = 1024;
+    while (e != 0) {
+        if (e & 1) result = result * base >> 10;
+        base = base * base >> 10;
+        e >>= 1;
+    }
+    return result;
+}
+
+/* Blinn-Phong with a metallic/roughness flavour: roughness widens and dims the highlight,
+ * metallic tints it with the base color and trades diffuse for a fake environment term. */
+static uint32_t shade_surface(const struct material *m, const int n[3], const int v[3],
+                              const struct light_hit *hits, int count)
+{
+    int base[3] = {(int)(m->base_color >> 16) & 255, (int)(m->base_color >> 8) & 255,
+                   (int)m->base_color & 255};
+    int metal = m->metallic * 1024 / 100;
+    int gloss = 100 - m->roughness;
+    int shininess = 2 + gloss * gloss / 80;
+    int spec_strength = (gloss * 5 * (1024 - metal) + (350 + gloss * 7) * metal) / 1024;
+    int ambient = 220 + n[1] * 80 / 1024;
+    int diffuse[3] = {0, 0, 0};
+    int spec[3] = {0, 0, 0};
+
+    for (int i = 0; i < count; i++) {
+        const struct light_hit *h = &hits[i];
+        int ndl = dot3(n, h->l);
+        if (ndl <= 0) continue;
+        int half[3];
+        normalize3(h->l[0] + v[0], h->l[1] + v[1], h->l[2] + v[2], half);
+        int ndh = dot3(n, half);
+        int s = ndh > 0 ? pow_fixed(ndh, shininess) : 0;
+        for (int ch = 0; ch < 3; ch++) {
+            diffuse[ch] += ndl * h->rgb[ch] / 1024;
+            spec[ch] += s * h->rgb[ch] / 1024;
+        }
     }
 
-    for (int f = 0; f < 6 && count < MAX_FACES; f++) {
-        const int *idx = cube_faces[f];
-        if (!on_screen[idx[0]] || !on_screen[idx[1]] ||
-            !on_screen[idx[2]] || !on_screen[idx[3]]) {
-            continue;
-        }
-        /* Backface cull via signed screen-space area. */
-        long area = 0;
-        for (int k = 0; k < 4; k++) {
-            const int *p = screen[idx[k]];
-            const int *q = screen[idx[(k + 1) & 3]];
-            area += (long)p[0] * q[1] - (long)q[0] * p[1];
-        }
-        if (area <= 0) continue;
+    int diffuse_weight = 1024 - metal * 3 / 4;
+    int env = metal * 200 / 1024;
+    int out[3];
+    for (int ch = 0; ch < 3; ch++) {
+        int spec_color = (255 * (1024 - metal) + base[ch] * metal) / 1024;
+        int value = base[ch] * (ambient + env + diffuse[ch] * diffuse_weight / 1024) / 1024 +
+                    spec_color * (spec[ch] * spec_strength / 1024) / 1024;
+        out[ch] = value < 0 ? 0 : value > 255 ? 255 : value;
+    }
+    return rgb((uint8_t)out[0], (uint8_t)out[1], (uint8_t)out[2]);
+}
 
-        int nx = cube_normals[f][0] * 1024;
-        int ny = cube_normals[f][1] * 1024;
-        int nz = cube_normals[f][2] * 1024;
-        int wnx = (nx * ac - nz * as) / 1024;
-        int wnz = (nx * as + nz * ac) / 1024;
-        int intensity = light_intensity(wnx, ny, wnz);
-
-        struct face *out = &faces[count++];
-        int depth = 0;
-        for (int k = 0; k < 4; k++) {
-            out->points[k][0] = screen[idx[k]][0];
-            out->points[k][1] = screen[idx[k]][1];
-            depth += view[idx[k]].z;
+static int gather_lights(struct view_point p, const int v[3], struct light_hit *hits)
+{
+    if (light_count == 0) {
+        /* No light objects: fall back to a camera headlight so the scene stays visible. */
+        for (int a = 0; a < 3; a++) {
+            hits[0].l[a] = v[a];
+            hits[0].rgb[a] = 820;
         }
-        out->depth = depth;
-        out->color = shade(o->color, intensity, 256);
-        out->outline = selected;
+        return 1;
+    }
+    for (int i = 0; i < light_count; i++) {
+        const struct light *L = &lights[i];
+        int dist = normalize3(L->pos.x - p.x, L->pos.y - p.y, L->pos.z - p.z, hits[i].l);
+        int att = 1024 * 1000 / (1000 + dist);
+        for (int ch = 0; ch < 3; ch++) hits[i].rgb[ch] = L->rgb[ch] * att / 1024;
+    }
+    return light_count;
+}
+
+/* ---------- Face pipeline ---------- */
+
+static int emit_face(const struct camera *c, const struct view_point *v, int n,
+                     const struct material *m, int outline, int count)
+{
+    if (count >= MAX_FACES) return count;
+    int sp[4][2];
+    for (int k = 0; k < n; k++) {
+        if (!project(c, v[k], &sp[k][0], &sp[k][1])) return count;
+    }
+    /* Back-face cull via signed screen-space area (clockwise = front). */
+    long area = 0;
+    for (int k = 0; k < n; k++) {
+        int j = (k + 1) % n;
+        area += (long)sp[k][0] * sp[j][1] - (long)sp[j][0] * sp[k][1];
+    }
+    if (area <= 0) return count;
+
+    /* Newell's method: robust for quads with a collapsed edge (sphere poles, triangles). */
+    int64_t nx = 0, ny = 0, nz = 0;
+    struct view_point center = {0, 0, 0};
+    for (int k = 0; k < n; k++) {
+        int j = (k + 1) % n;
+        nx += (int64_t)(v[k].y - v[j].y) * (v[k].z + v[j].z);
+        ny += (int64_t)(v[k].z - v[j].z) * (v[k].x + v[j].x);
+        nz += (int64_t)(v[k].x - v[j].x) * (v[k].y + v[j].y);
+        center.x += v[k].x;
+        center.y += v[k].y;
+        center.z += v[k].z;
+    }
+    center.x /= n;
+    center.y /= n;
+    center.z /= n;
+    int normal[3];
+    int to_eye[3];
+    normalize3(nx, ny, nz, normal);
+    normalize3(-center.x, -center.y, -center.z, to_eye);
+
+    struct light_hit hits[MAX_LIGHTS];
+    int hit_count = gather_lights(center, to_eye, hits);
+
+    struct face *out = &faces[count];
+    for (int k = 0; k < 4; k++) {
+        int src = k < n ? k : n - 1;
+        out->points[k][0] = sp[src][0];
+        out->points[k][1] = sp[src][1];
+    }
+    out->depth = center.z;
+    out->color = shade_surface(m, normal, to_eye, hits, hit_count);
+    out->outline = outline;
+    order[count] = (uint16_t)count;
+    return count + 1;
+}
+
+static int collect_cube(const struct camera *c, const struct xform *t, const struct material *m,
+                        int outline, int count)
+{
+    struct view_point view[8];
+    for (int i = 0; i < 8; i++) {
+        view[i] = xform_view(c, t, cube_vertices[i][0] * 1024, cube_vertices[i][1] * 1024,
+                             cube_vertices[i][2] * 1024);
+    }
+    for (int f = 0; f < 6; f++) {
+        struct view_point q[4];
+        for (int k = 0; k < 4; k++) q[k] = view[cube_faces[f][k]];
+        count = emit_face(c, q, 4, m, outline, count);
     }
     return count;
 }
 
-static int collect_sphere(const struct camera *c, struct scene_object *o, int count)
+static int collect_sphere(const struct camera *c, const struct xform *t, const struct material *m,
+                          int count)
 {
     struct view_point view[SPHERE_LAT + 1][SPHERE_LON];
-    int screen[SPHERE_LAT + 1][SPHERE_LON][2];
-    int on_screen[SPHERE_LAT + 1][SPHERE_LON];
     const int lat_step = 128 / SPHERE_LAT;
     const int lon_step = 256 / SPHERE_LON;
 
     for (int i = 0; i <= SPHERE_LAT; i++) {
         int lat = -64 + i * lat_step;
-        int ring = o->scale * icos(lat) / 1024;
-        int y = o->scale * isin(lat) / 1024;
+        int ring = icos(lat);
+        int y = isin(lat);
         for (int j = 0; j < SPHERE_LON; j++) {
-            int lon = j * lon_step + o->angle;
-            view[i][j] = to_view(c, o->x + ring * icos(lon) / 1024, o->y + y,
-                                 o->z + ring * isin(lon) / 1024);
-            on_screen[i][j] = project(c, view[i][j], &screen[i][j][0], &screen[i][j][1]);
+            int lon = j * lon_step;
+            view[i][j] = xform_view(c, t, ring * icos(lon) / 1024, y, ring * isin(lon) / 1024);
         }
     }
-
     for (int i = 0; i < SPHERE_LAT; i++) {
-        for (int j = 0; j < SPHERE_LON && count < MAX_FACES; j++) {
+        for (int j = 0; j < SPHERE_LON; j++) {
             int jn = (j + 1) % SPHERE_LON;
-            int idx[4][2] = {{i, j}, {i + 1, j}, {i + 1, jn}, {i, jn}};
-            int ok = 1;
-            for (int k = 0; k < 4; k++) ok &= on_screen[idx[k][0]][idx[k][1]];
-            if (!ok) continue;
-
-            long area = 0;
-            for (int k = 0; k < 4; k++) {
-                const int *p = screen[idx[k][0]][idx[k][1]];
-                const int *q = screen[idx[(k + 1) & 3][0]][idx[(k + 1) & 3][1]];
-                area += (long)p[0] * q[1] - (long)q[0] * p[1];
-            }
-            if (area <= 0) continue;
-
-            int lat = -64 + i * lat_step + lat_step / 2;
-            int lon = j * lon_step + lon_step / 2 + o->angle;
-            int nx = icos(lat) * icos(lon) / 1024;
-            int ny = isin(lat);
-            int nz = icos(lat) * isin(lon) / 1024;
-
-            struct face *out = &faces[count++];
-            int depth = 0;
-            for (int k = 0; k < 4; k++) {
-                out->points[k][0] = screen[idx[k][0]][idx[k][1]][0];
-                out->points[k][1] = screen[idx[k][0]][idx[k][1]][1];
-                depth += view[idx[k][0]][idx[k][1]].z;
-            }
-            out->depth = depth;
-            out->color = shade(o->color, light_intensity(nx, ny, nz), 256);
-            out->outline = 0;
+            struct view_point q[4] = {view[i][j], view[i + 1][j], view[i + 1][jn], view[i][jn]};
+            count = emit_face(c, q, 4, m, 0, count);
         }
     }
     return count;
 }
 
-static void draw_selection_ring(int cx, int cy, int r)
+static int collect_mesh(const struct camera *c, const struct xform *t, const struct material *m,
+                        int mesh_index, int count)
 {
-    for (int a = 0; a < 256; a += 8) {
-        gfx_line(cx + icos(a) * r / 1024, cy + isin(a) * r / 1024,
-                 cx + icos(a + 8) * r / 1024, cy + isin(a + 8) * r / 1024, rgb(255, 210, 60));
+    const struct mesh *mesh = mesh_get(mesh_index);
+    if (mesh == 0) return count;
+    for (int i = 0; i < mesh->vertex_count; i++) {
+        const struct mesh_vertex *mv = &mesh->vertices[i];
+        mesh_view[i] = xform_view(c, t, mv->x, mv->y, mv->z);
     }
+    for (int f = 0; f < mesh->face_count; f++) {
+        const struct mesh_face *mf = &mesh->faces[f];
+        int n = mf->v[3] == mf->v[2] ? 3 : 4;
+        struct view_point q[4];
+        for (int k = 0; k < n; k++) q[k] = mesh_view[mf->v[k]];
+        count = emit_face(c, q, n, m, 0, count);
+    }
+    return count;
+}
+
+static int collect_object(const struct camera *c, const struct scene_object *o,
+                          const struct material *m, int outline, int count)
+{
+    struct xform t;
+    xform_init(&t, o);
+    if (o->kind == OBJECT_CUBE) return collect_cube(c, &t, m, outline, count);
+    if (o->kind == OBJECT_SPHERE) return collect_sphere(c, &t, m, count);
+    if (o->kind == OBJECT_MESH) return collect_mesh(c, &t, m, o->mesh, count);
+    return count;
 }
 
 static void sort_faces_far_first(int count)
 {
-    for (int i = 1; i < count; i++) {
-        struct face key = faces[i];
-        int j = i - 1;
-        while (j >= 0 && faces[j].depth < key.depth) {
-            faces[j + 1] = faces[j];
-            j--;
+    for (int gap = count / 2; gap > 0; gap /= 2) {
+        for (int i = gap; i < count; i++) {
+            uint16_t key = order[i];
+            int j = i;
+            while (j >= gap && faces[order[j - gap]].depth < faces[key].depth) {
+                order[j] = order[j - gap];
+                j -= gap;
+            }
+            order[j] = key;
         }
-        faces[j + 1] = key;
     }
 }
+
+static void draw_faces(int count)
+{
+    sort_faces_far_first(count);
+    for (int i = 0; i < count; i++) {
+        const struct face *f = &faces[order[i]];
+        gfx_fill_quad((const int (*)[2])f->points, f->color);
+        if (f->outline) {
+            for (int k = 0; k < 4; k++) {
+                const int *p = f->points[k];
+                const int *q = f->points[(k + 1) & 3];
+                gfx_line(p[0], p[1], q[0], q[1], rgb(255, 210, 60));
+            }
+        }
+    }
+}
+
+/* ---------- Overlays ---------- */
+
+static void fill_circle(int cx, int cy, int r, uint32_t color)
+{
+    for (int dy = -r; dy <= r; dy++) {
+        int w = (int)isqrt64((uint64_t)(r * r - dy * dy));
+        gfx_hline(cx - w, cx + w, cy + dy, color);
+    }
+}
+
+static void draw_circle(int cx, int cy, int r, uint32_t color)
+{
+    for (int a = 0; a < 256; a += 8) {
+        gfx_line(cx + icos(a) * r / 1024, cy + isin(a) * r / 1024,
+                 cx + icos(a + 8) * r / 1024, cy + isin(a + 8) * r / 1024, color);
+    }
+}
+
+static void draw_empty(const struct camera *c, const struct scene_object *o, int selected)
+{
+    static const uint32_t normal[3] = {0xdc4646, 0x46c85a, 0x5078e6};
+    static const uint32_t bright[3] = {0xff7878, 0x8cff8c, 0x8caaff};
+    struct xform t;
+    xform_init(&t, o);
+    for (int a = 0; a < 3; a++) {
+        int local[3] = {0, 0, 0};
+        local[a] = 1024;
+        int end[3];
+        xform_world(&t, local[0], local[1], local[2], end);
+        draw_world_line(c, o->x, o->y, o->z, end[0], end[1], end[2],
+                        selected ? bright[a] : normal[a]);
+    }
+}
+
+static void draw_light(const struct camera *c, const struct scene_object *o, int selected)
+{
+    uint32_t stem = rgb(80, 86, 100);
+    draw_world_line(c, o->x, o->y, o->z, o->x, GRID_Y, o->z, stem);
+    draw_world_line(c, o->x - 12, GRID_Y, o->z, o->x + 12, GRID_Y, o->z, stem);
+    draw_world_line(c, o->x, GRID_Y, o->z - 12, o->x, GRID_Y, o->z + 12, stem);
+    if (!o->visible) return;
+    int x = o->screen_x;
+    int y = o->screen_y;
+    for (int a = 0; a < 256; a += 32) {
+        gfx_line(x + icos(a) * 9 / 1024, y + isin(a) * 9 / 1024, x + icos(a) * 14 / 1024,
+                 y + isin(a) * 14 / 1024, o->light_color);
+    }
+    fill_circle(x, y, 6, o->light_color);
+    draw_circle(x, y, 6, rgb(20, 20, 24));
+    if (selected) draw_circle(x, y, 18, rgb(255, 210, 60));
+}
+
+static void draw_bounds(const struct camera *c, const struct scene_object *o)
+{
+    const struct mesh *m = mesh_get(o->mesh);
+    int hh = m != 0 ? m->half_height : 1024;
+    struct xform t;
+    xform_init(&t, o);
+    int corner[8][3];
+    for (int i = 0; i < 8; i++) {
+        xform_world(&t, cube_vertices[i][0] * 1024, cube_vertices[i][1] * hh,
+                    cube_vertices[i][2] * 1024, corner[i]);
+    }
+    for (int e = 0; e < 12; e++) {
+        const int *a = corner[cube_edges[e][0]];
+        const int *b = corner[cube_edges[e][1]];
+        draw_world_line(c, a[0], a[1], a[2], b[0], b[1], b[2], rgb(255, 210, 60));
+    }
+}
+
+/* ---------- Scene ---------- */
 
 void render_scene(struct scene *s, struct rect viewport)
 {
     struct camera c;
-    c.ys = isin(s->camera_yaw);
-    c.yc = icos(s->camera_yaw);
-    c.ps = isin(s->camera_pitch);
-    c.pc = icos(s->camera_pitch);
-    c.distance = s->camera_distance;
-    c.focal = viewport.h;
-    c.cx = viewport.x + viewport.w / 2;
-    c.cy = viewport.y + viewport.h / 2;
+    camera_init(&c, s->camera_yaw, s->camera_pitch, s->camera_distance, viewport.h, viewport);
+    last_camera = c;
+    have_camera = 1;
 
     gfx_set_clip(viewport);
     if (s->show_grid) draw_grid(&c);
+
+    light_count = 0;
+    for (int i = 0; i < SCENE_MAX_OBJECTS && light_count < MAX_LIGHTS; i++) {
+        const struct scene_object *o = &s->objects[i];
+        if (!o->used || o->kind != OBJECT_LIGHT) continue;
+        struct light *L = &lights[light_count++];
+        L->pos = to_view(&c, o->x, o->y, o->z);
+        L->rgb[0] = (int)((o->light_color >> 16) & 255) * 4 * o->intensity / 100;
+        L->rgb[1] = (int)((o->light_color >> 8) & 255) * 4 * o->intensity / 100;
+        L->rgb[2] = (int)(o->light_color & 255) * 4 * o->intensity / 100;
+    }
 
     int count = 0;
     for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
@@ -269,28 +585,24 @@ void render_scene(struct scene *s, struct rect viewport)
         if (!o->used) continue;
         struct view_point center = to_view(&c, o->x, o->y, o->z);
         o->visible = project(&c, center, &o->screen_x, &o->screen_y);
-        o->screen_r = o->visible ? o->scale * c.focal / center.z : 0;
-        if (o->kind == OBJECT_CUBE) count = collect_cube(&c, o, i == s->selected, count);
-        if (o->kind == OBJECT_SPHERE) count = collect_sphere(&c, o, count);
-    }
-
-    sort_faces_far_first(count);
-    for (int i = 0; i < count; i++) {
-        gfx_fill_quad((const int (*)[2])faces[i].points, faces[i].color);
-        if (faces[i].outline) {
-            for (int k = 0; k < 4; k++) {
-                const int *p = faces[i].points[k];
-                const int *q = faces[i].points[(k + 1) & 3];
-                gfx_line(p[0], p[1], q[0], q[1], rgb(255, 210, 60));
-            }
+        int extent = o->scale;
+        for (int a = 0; a < 3; a++) {
+            if (o->scale * o->stretch[a] / 100 > extent) extent = o->scale * o->stretch[a] / 100;
         }
+        o->screen_r = !o->visible ? 0 : o->kind == OBJECT_LIGHT ? 12 : extent * c.focal / center.z;
+        count = collect_object(&c, o, scene_object_material(s, o), i == s->selected, count);
     }
+    draw_faces(count);
 
     for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
-        struct scene_object *o = &s->objects[i];
-        if (o->used && o->kind == OBJECT_EMPTY) draw_empty(&c, o, i == s->selected);
-        if (o->used && o->visible && o->kind == OBJECT_SPHERE && i == s->selected) {
-            draw_selection_ring(o->screen_x, o->screen_y, o->screen_r + 2);
+        const struct scene_object *o = &s->objects[i];
+        if (!o->used) continue;
+        int selected = i == s->selected;
+        if (o->kind == OBJECT_EMPTY) draw_empty(&c, o, selected);
+        if (o->kind == OBJECT_LIGHT) draw_light(&c, o, selected);
+        if (selected && o->kind == OBJECT_MESH) draw_bounds(&c, o);
+        if (selected && o->kind == OBJECT_SPHERE && o->visible) {
+            draw_circle(o->screen_x, o->screen_y, o->screen_r + 2, rgb(255, 210, 60));
         }
     }
 
@@ -306,7 +618,8 @@ int render_pick(const struct scene *s, int x, int y)
     for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
         const struct scene_object *o = &s->objects[i];
         if (!o->used || !o->visible) continue;
-        int r = o->kind == OBJECT_CUBE ? o->screen_r * 3 / 2 : o->screen_r + 4;
+        int r = o->kind == OBJECT_CUBE || o->kind == OBJECT_MESH ? o->screen_r * 3 / 2
+                                                                  : o->screen_r + 4;
         if (r < 20) r = 20;
         long dx = o->screen_x - x;
         long dy = o->screen_y - y;
@@ -319,4 +632,320 @@ int render_pick(const struct scene *s, int x, int y)
         }
     }
     return best;
+}
+
+/* ---------- Transform gizmo ---------- */
+
+static struct {
+    int active;
+    enum gizmo_mode mode;
+    int origin[2];
+    int world_len;
+    int axis_end[3][2];
+    int axis_ok[3];
+    int ring[3][RING_STEPS + 1][2];
+    int ring_ok[3][RING_STEPS + 1];
+    int ring_front[3][RING_STEPS + 1];
+} giz;
+
+static const uint32_t axis_colors[3] = {0xe64646, 0x5ad25a, 0x5082f0};
+#define GIZMO_HOT rgb(255, 220, 60)
+
+static void thick_line(int x0, int y0, int x1, int y1, uint32_t color)
+{
+    gfx_line(x0, y0, x1, y1, color);
+    gfx_line(x0 + 1, y0, x1 + 1, y1, color);
+    gfx_line(x0, y0 + 1, x1, y1 + 1, color);
+}
+
+static void draw_arrowhead(int x0, int y0, int x1, int y1, uint32_t color)
+{
+    int dx = x1 - x0;
+    int dy = y1 - y0;
+    int len = (int)isqrt64((uint64_t)(dx * dx + dy * dy));
+    if (len < 4) return;
+    int ux = dx * 1024 / len;
+    int uy = dy * 1024 / len;
+    int tip[2] = {x1 + ux * 10 / 1024, y1 + uy * 10 / 1024};
+    int pts[4][2] = {
+        {x1 - uy * 5 / 1024, y1 + ux * 5 / 1024},
+        {tip[0], tip[1]},
+        {x1 + uy * 5 / 1024, y1 - ux * 5 / 1024},
+        {x1 + uy * 5 / 1024, y1 - ux * 5 / 1024},
+    };
+    /* Either winding: fill_quad draws scanline spans. */
+    gfx_fill_quad((const int (*)[2])pts, color);
+}
+
+static void ring_point(const struct scene_object *o, int axis, int t, int out[3])
+{
+    int c = icos(t);
+    int s = isin(t);
+    out[0] = out[1] = out[2] = 0;
+    if (axis == 0) {
+        out[1] = c;
+        out[2] = s;
+        rotate_vec(out, o->angle, 0, 0);
+    } else if (axis == 1) {
+        out[0] = c;
+        out[2] = s;
+    } else {
+        out[0] = c;
+        out[1] = s;
+        rotate_vec(out, o->angle, o->pitch, 0);
+    }
+}
+
+void render_gizmo(const struct scene *s, enum gizmo_mode mode, int hot)
+{
+    giz.active = 0;
+    if (mode == GIZMO_NONE || !have_camera) return;
+    if (s->selected < 0 || s->selected >= SCENE_MAX_OBJECTS) return;
+    const struct scene_object *o = &s->objects[s->selected];
+    if (!o->used) return;
+    if (o->kind == OBJECT_LIGHT && mode != GIZMO_MOVE) return;
+
+    const struct camera *c = &last_camera;
+    struct view_point center = to_view(c, o->x, o->y, o->z);
+    if (center.z < NEAR_Z * 2) return;
+    if (!project(c, center, &giz.origin[0], &giz.origin[1])) return;
+    giz.mode = mode;
+    giz.world_len = GIZMO_PIXELS * center.z / c->focal;
+    int G = giz.world_len;
+
+    gfx_set_clip(c->viewport);
+    if (mode == GIZMO_ROTATE) {
+        for (int a = 0; a < 3; a++) {
+            for (int k = 0; k <= RING_STEPS; k++) {
+                int p[3];
+                ring_point(o, a, k * 256 / RING_STEPS, p);
+                struct view_point v = to_view(c, o->x + p[0] * G / 1024, o->y + p[1] * G / 1024,
+                                              o->z + p[2] * G / 1024);
+                giz.ring_front[a][k] = v.z <= center.z;
+                giz.ring_ok[a][k] = project(c, v, &giz.ring[a][k][0], &giz.ring[a][k][1]);
+            }
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            for (int a = 0; a < 3; a++) {
+                uint32_t color = hot == a ? GIZMO_HOT : axis_colors[a];
+                for (int k = 0; k < RING_STEPS; k++) {
+                    if (!giz.ring_ok[a][k] || !giz.ring_ok[a][k + 1]) continue;
+                    int front = giz.ring_front[a][k] && giz.ring_front[a][k + 1];
+                    if (front != pass) continue;
+                    const int *p = giz.ring[a][k];
+                    const int *q = giz.ring[a][k + 1];
+                    if (front) thick_line(p[0], p[1], q[0], q[1], color);
+                    else gfx_line(p[0], p[1], q[0], q[1], shade(color, 1, 2));
+                }
+            }
+        }
+        draw_circle(giz.origin[0], giz.origin[1], 3, rgb(230, 230, 230));
+    } else {
+        for (int a = 0; a < 3; a++) {
+            int dir[3] = {0, 0, 0};
+            dir[a] = 1024;
+            if (mode == GIZMO_SCALE) rotate_vec(dir, o->angle, o->pitch, o->roll);
+            giz.axis_ok[a] = project_world(c, o->x + dir[0] * G / 1024, o->y + dir[1] * G / 1024,
+                                           o->z + dir[2] * G / 1024, &giz.axis_end[a][0],
+                                           &giz.axis_end[a][1]);
+        }
+        for (int a = 0; a < 3; a++) {
+            if (!giz.axis_ok[a]) continue;
+            uint32_t color = hot == a ? GIZMO_HOT : axis_colors[a];
+            const int *e = giz.axis_end[a];
+            thick_line(giz.origin[0], giz.origin[1], e[0], e[1], color);
+            if (mode == GIZMO_MOVE) {
+                draw_arrowhead(giz.origin[0], giz.origin[1], e[0], e[1], color);
+            } else {
+                gfx_fill_rect(e[0] - 4, e[1] - 4, 9, 9, color);
+                gfx_rect(e[0] - 4, e[1] - 4, 9, 9, rgb(20, 20, 24));
+            }
+        }
+        uint32_t center_color = hot == GIZMO_CENTER ? GIZMO_HOT : rgb(230, 230, 230);
+        if (mode == GIZMO_MOVE) {
+            gfx_rect(giz.origin[0] - 6, giz.origin[1] - 6, 13, 13, center_color);
+            gfx_rect(giz.origin[0] - 5, giz.origin[1] - 5, 11, 11, center_color);
+        } else {
+            gfx_fill_rect(giz.origin[0] - 5, giz.origin[1] - 5, 11, 11, center_color);
+        }
+    }
+    gfx_reset_clip();
+    giz.active = 1;
+}
+
+static long segment_dist2(int px, int py, const int a[2], const int b[2])
+{
+    long dx = b[0] - a[0];
+    long dy = b[1] - a[1];
+    long len2 = dx * dx + dy * dy;
+    long t = len2 > 0 ? ((long)(px - a[0]) * dx + (long)(py - a[1]) * dy) * 1024 / len2 : 0;
+    if (t < 0) t = 0;
+    if (t > 1024) t = 1024;
+    long cx = a[0] + dx * t / 1024 - px;
+    long cy = a[1] + dy * t / 1024 - py;
+    return cx * cx + cy * cy;
+}
+
+/* Returns the handle under the point and, for rings, the nearest segment. */
+static int gizmo_hit(int x, int y, int *segment)
+{
+    if (!giz.active) return -1;
+    const long limit = 7 * 7;
+    int best = -1;
+    long best_d = limit + 1;
+    if (giz.mode == GIZMO_ROTATE) {
+        for (int a = 0; a < 3; a++) {
+            for (int k = 0; k < RING_STEPS; k++) {
+                if (!giz.ring_ok[a][k] || !giz.ring_ok[a][k + 1]) continue;
+                long d = segment_dist2(x, y, giz.ring[a][k], giz.ring[a][k + 1]);
+                /* Prefer front-facing segments when rings overlap. */
+                if (!giz.ring_front[a][k]) d += 9;
+                if (d < best_d) {
+                    best_d = d;
+                    best = a;
+                    if (segment) *segment = k;
+                }
+            }
+        }
+        return best_d <= limit ? best : -1;
+    }
+    long dx = x - giz.origin[0];
+    long dy = y - giz.origin[1];
+    if (dx * dx + dy * dy <= 8 * 8) return GIZMO_CENTER;
+    for (int a = 0; a < 3; a++) {
+        if (!giz.axis_ok[a]) continue;
+        long d = segment_dist2(x, y, giz.origin, giz.axis_end[a]);
+        long ex = x - giz.axis_end[a][0];
+        long ey = y - giz.axis_end[a][1];
+        if (ex * ex + ey * ey <= 10 * 10) d = 0;
+        if (d < best_d) {
+            best_d = d;
+            best = a;
+        }
+    }
+    return best_d <= limit ? best : -1;
+}
+
+int render_gizmo_pick(int x, int y)
+{
+    return gizmo_hit(x, y, 0);
+}
+
+void render_gizmo_drag_vector(int handle, int x, int y, int *vx, int *vy, int *world_len)
+{
+    *vx = 0;
+    *vy = 0;
+    *world_len = giz.world_len;
+    if (!giz.active || handle < 0 || handle > 2) return;
+    if (giz.mode == GIZMO_ROTATE) {
+        int segment = 0;
+        if (gizmo_hit(x, y, &segment) != handle) segment = 0;
+        *vx = giz.ring[handle][segment + 1][0] - giz.ring[handle][segment][0];
+        *vy = giz.ring[handle][segment + 1][1] - giz.ring[handle][segment][1];
+        *world_len = 256 / RING_STEPS;
+        return;
+    }
+    *vx = giz.axis_end[handle][0] - giz.origin[0];
+    *vy = giz.axis_end[handle][1] - giz.origin[1];
+}
+
+/* ---------- Asset previews ---------- */
+
+#define BALL_MAX_R 32
+#define BALL_SIZE (2 * BALL_MAX_R + 1)
+#define BALL_CACHE 20
+#define BALL_EMPTY 0xffffffffu
+
+struct ball_entry {
+    int valid;
+    uint32_t color;
+    int roughness;
+    int metallic;
+    int r;
+    uint32_t pixels[BALL_SIZE * BALL_SIZE];
+};
+
+static struct ball_entry ball_cache[BALL_CACHE];
+static int ball_next;
+
+static void build_ball(struct ball_entry *b, const struct material *m, int r)
+{
+    struct light_hit hits[2];
+    normalize3(-500, 650, -600, hits[0].l);
+    normalize3(800, 250, 350, hits[1].l);
+    for (int ch = 0; ch < 3; ch++) {
+        hits[0].rgb[ch] = 1000;
+        hits[1].rgb[ch] = ch == 2 ? 420 : 300;
+    }
+    int eye[3] = {0, 0, -1024};
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            uint32_t *px = &b->pixels[(dy + BALL_MAX_R) * BALL_SIZE + dx + BALL_MAX_R];
+            int d2 = dx * dx + dy * dy;
+            if (d2 > r * r) {
+                *px = BALL_EMPTY;
+                continue;
+            }
+            int n[3];
+            normalize3(dx, -dy, -(int64_t)isqrt64((uint64_t)(r * r - d2)), n);
+            *px = shade_surface(m, n, eye, hits, 2);
+        }
+    }
+    b->valid = 1;
+    b->color = m->base_color;
+    b->roughness = m->roughness;
+    b->metallic = m->metallic;
+    b->r = r;
+}
+
+void render_material_ball(int cx, int cy, int r, const struct material *m)
+{
+    if (r > BALL_MAX_R) r = BALL_MAX_R;
+    struct ball_entry *b = 0;
+    for (int i = 0; i < BALL_CACHE; i++) {
+        struct ball_entry *e = &ball_cache[i];
+        if (e->valid && e->color == m->base_color && e->roughness == m->roughness &&
+            e->metallic == m->metallic && e->r == r) {
+            b = e;
+            break;
+        }
+    }
+    if (b == 0) {
+        b = &ball_cache[ball_next];
+        ball_next = (ball_next + 1) % BALL_CACHE;
+        build_ball(b, m, r);
+    }
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            uint32_t px = b->pixels[(dy + BALL_MAX_R) * BALL_SIZE + dx + BALL_MAX_R];
+            if (px != BALL_EMPTY) gfx_pixel(cx + dx, cy + dy, px);
+        }
+    }
+}
+
+void render_object_preview(enum object_kind kind, int mesh, const struct material *m, struct rect r,
+                           int yaw)
+{
+    struct camera c;
+    camera_init(&c, yaw, 22, 420, r.h * 5 / 4, r);
+    struct scene_object o;
+    for (unsigned int i = 0; i < sizeof(o); i++) ((char *)&o)[i] = 0;
+    o.used = 1;
+    o.kind = kind;
+    o.mesh = mesh;
+    o.scale = kind == OBJECT_SPHERE ? 120 : 100;
+    o.stretch[0] = o.stretch[1] = o.stretch[2] = 100;
+
+    int saved_count = light_count;
+    struct light saved = lights[0];
+    light_count = 1;
+    lights[0].pos = (struct view_point){-500, 600, 0};
+    lights[0].rgb[0] = lights[0].rgb[1] = lights[0].rgb[2] = 1300;
+
+    gfx_set_clip(r);
+    draw_faces(collect_object(&c, &o, m, 0, 0));
+    gfx_reset_clip();
+
+    lights[0] = saved;
+    light_count = saved_count;
 }

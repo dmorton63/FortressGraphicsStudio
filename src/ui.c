@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "gfx.h"
 #include "input.h"
+#include "mesh.h"
 #include "mm.h"
 #include "power.h"
 #include "render3d.h"
@@ -43,6 +44,8 @@ enum action {
     ACT_ADD_CUBE,
     ACT_ADD_EMPTY,
     ACT_ADD_SPHERE,
+    ACT_ADD_LIGHT,
+    ACT_SHOW_ASSETS,
     ACT_SHUTDOWN,
     ACT_REBOOT,
     ACT_AI_FOCUS,
@@ -70,7 +73,8 @@ static const struct menu menus[] = {
     {"FILE", {{"New Scene", ACT_NEW_SCENE}, {"Restart", ACT_REBOOT}, {"Shut Down", ACT_SHUTDOWN},
               {"About", ACT_ABOUT}}, 4},
     {"EDIT", {{"Duplicate", ACT_DUPLICATE}, {"Delete", ACT_DELETE}, {"Deselect", ACT_DESELECT}}, 3},
-    {"CREATE", {{"Cube", ACT_ADD_CUBE}, {"Sphere", ACT_ADD_SPHERE}, {"Empty", ACT_ADD_EMPTY}}, 3},
+    {"CREATE", {{"Cube", ACT_ADD_CUBE}, {"Sphere", ACT_ADD_SPHERE}, {"Empty", ACT_ADD_EMPTY},
+                {"Light", ACT_ADD_LIGHT}, {"Mesh (Assets)", ACT_SHOW_ASSETS}}, 5},
     {"AI", {{"Ask Assistant", ACT_AI_FOCUS}, {"Clear Chat", ACT_AI_CLEAR}, {"Commands", ACT_AI_HELP}}, 3},
     {"BUILD", {{"Build Scene", ACT_BUILD}}, 1},
     {"SETTINGS", {{"Toggle Grid", ACT_TOGGLE_GRID}, {"Toggle Animation", ACT_TOGGLE_ANIM},
@@ -87,6 +91,7 @@ struct named_color {
     uint32_t value;
 };
 
+/* Named colors, used for light colors. Surface colors come from scene materials. */
 static const struct named_color palette[] = {
     {"blue", 0x4696ff},   {"orange", 0xf0783c}, {"green", 0x5adc8c},
     {"red", 0xe04848},    {"yellow", 0xf0d040}, {"purple", 0xa070f0},
@@ -124,10 +129,10 @@ static const char *tool_names[TOOL_COUNT] = {"Select", "Move", "Rotate", "Scale"
 static const char tool_keys[TOOL_COUNT] = {'q', 'w', 'e', 'r', 'p', 'c'};
 static const char *tool_hints[TOOL_COUNT] = {
     "Select: click an object to select it, drag empty space to orbit",
-    "Move: drag an object across the ground plane (camera-relative)",
-    "Rotate: drag an object left/right to turn it",
-    "Scale: drag an object up/down to resize it",
-    "Paint: click an object to apply the paint color (pick colors in MATERIALS)",
+    "Move: drag an arrow for X/Y/Z, the center square or the object to slide on the ground",
+    "Rotate: drag a ring to rotate about X/Y/Z, or drag the object left/right to turn it",
+    "Scale: drag an axis box to stretch, the center box or the object up/down to resize",
+    "Paint: click an object to apply the paint material (choose it in MATERIALS)",
     "Camera: drag to orbit, +/- or arrows to zoom and orbit",
 };
 
@@ -142,7 +147,11 @@ static enum drag_mode dragging;
 static int drag_start_mouse_x;
 static int drag_start_mouse_y;
 static struct scene_object drag_start;
-static uint32_t paint_color = 0xe04848;
+static int drag_handle = -1;
+static int drag_vx;
+static int drag_vy;
+static int drag_len;
+static int paint_material = 3;
 
 static int playing;
 static struct scene play_snapshot;
@@ -217,7 +226,8 @@ static void layout(void)
     int body_y = MENU_H + TOOLBAR_H;
     int body_h = screen_h - body_y - TABS_H - STATUS_H;
     int left_top_h = body_h * 3 / 5;
-    int right_top_h = body_h * 2 / 5;
+    int right_top_h = body_h * 53 / 100;
+    if (right_top_h < 300) right_top_h = 300;
 
     r_menu = (struct rect){0, 0, screen_w, MENU_H};
     r_toolbar = (struct rect){0, MENU_H, screen_w, TOOLBAR_H};
@@ -286,9 +296,10 @@ struct ai_help {
 };
 
 static const struct ai_help ai_help_table[] = {
-    {"create", "create cube|sphere|empty",
-     "Adds a new object and selects it. Also: add, make, new, spawn.",
-     "create a sphere"},
+    {"create", "create cube|sphere|empty|light|<mesh>",
+     "Adds a new object and selects it. Meshes are OBJ files loaded at boot (see 'list meshes'). "
+     "Also: add, make, new, spawn.",
+     "create a torus"},
     {"move", "move [name] x|y|z <n> | left|right|up|down|forward|back [n] | <x> <y> <z>",
      "Axis form moves by raw units. Direction form moves by grid spaces (50 units, default 1). "
      "Three numbers set the absolute position. Commas are optional.",
@@ -301,13 +312,24 @@ static const struct ai_help ai_help_table[] = {
      "duplicate"},
     {"scale", "scale [name] <5..300>", "Sets the object's half-size / radius. Also: size.",
      "scale 120"},
-    {"spin", "spin [name] <-16..16>", "Sets rotation speed around Y. 0 stops it. Also: rotate.",
-     "spin 4"},
-    {"color", "color [name] <color>",
-     "Colors: blue orange green red yellow purple white gray cyan pink. Also: colour, paint.",
+    {"stretch", "stretch [name] x|y|z <10..1000>", "Sets per-axis scale in percent.",
+     "stretch y 200"},
+    {"rotate", "rotate [name] [x|y|z] <degrees>", "Sets rotation about an axis (default Y). Also: turn.",
+     "rotate x 45"},
+    {"spin", "spin [name] <-16..16>", "Sets rotation speed around Y. 0 stops it.", "spin 4"},
+    {"color", "color [name] <material|color>",
+     "Assigns a material (see 'list materials'), or sets a light's color. Also: colour, paint.",
      "color cube_1 red"},
+    {"material", "material [name] <material>", "Assigns a material by name. Also: mat.",
+     "material torus_3 gold"},
+    {"roughness", "roughness [name] <0..100>",
+     "Sets roughness of the object's (shared) material. 0 = mirror, 100 = chalk.", "roughness 10"},
+    {"metallic", "metallic [name] <0..100>",
+     "Sets metallic of the object's (shared) material. Also: metal.", "metallic 100"},
+    {"intensity", "intensity [name] <0..300>", "Sets a light's brightness. Also: brightness.",
+     "intensity 150"},
     {"rename", "rename <new name>", "Renames the selected object.", "rename Hero"},
-    {"list", "list", "Lists all objects in the scene.", "list"},
+    {"list", "list [materials|meshes]", "Lists objects, materials or loaded meshes.", "list meshes"},
     {"grid", "grid on|off", "Shows or hides the ground grid.", "grid off"},
     {"animate", "animate on|off", "Pauses or resumes object spinning.", "animate off"},
     {"clear", "clear", "Clears the chat log.", "clear"},
@@ -319,7 +341,7 @@ static const struct ai_help ai_help_table[] = {
 
 static void help_list(void)
 {
-    char line[160];
+    char line[400];
     int n = k_format(line, sizeof(line), "Commands:");
     for (int i = 0; i < AI_HELP_COUNT; i++) {
         n += k_format(line + n, sizeof(line) - (size_t)n, " %s", ai_help_table[i].name);
@@ -343,6 +365,30 @@ static void help_command(const char *name)
 }
 
 /* ---------- Actions ---------- */
+
+/* New surfaces cycle through the plain color materials. */
+static int next_material(void)
+{
+    return scene_count(scene) % 10;
+}
+
+static int add_mesh_object(int mesh)
+{
+    int idx = scene_add_mesh(scene, mesh, scene_find_material(scene, "Chrome"));
+    if (idx >= 0) {
+        struct scene_object *o = &scene->objects[idx];
+        o->y = GRID_Y + scene_half_height(o);
+        set_status("Mesh created");
+    } else {
+        set_status("Scene is full");
+    }
+    return idx;
+}
+
+static int is_surface(const struct scene_object *o)
+{
+    return o->kind == OBJECT_CUBE || o->kind == OBJECT_SPHERE || o->kind == OBJECT_MESH;
+}
 
 static void run_action(enum action a)
 {
@@ -372,12 +418,19 @@ static void run_action(enum action a)
         scene->selected = -1;
         break;
     case ACT_ADD_CUBE:
-        set_status(scene_add(scene, OBJECT_CUBE, palette[scene_count(scene) % PALETTE_COUNT].value) >= 0
-                       ? "Cube created" : "Scene is full");
+        set_status(scene_add(scene, OBJECT_CUBE, next_material()) >= 0 ? "Cube created" : "Scene is full");
         break;
     case ACT_ADD_SPHERE:
-        set_status(scene_add(scene, OBJECT_SPHERE, palette[scene_count(scene) % PALETTE_COUNT].value) >= 0
-                       ? "Sphere created" : "Scene is full");
+        set_status(scene_add(scene, OBJECT_SPHERE, next_material()) >= 0 ? "Sphere created"
+                                                                         : "Scene is full");
+        break;
+    case ACT_ADD_LIGHT:
+        set_status(scene_add_light(scene, rgb(255, 255, 255), 80) >= 0 ? "Light created"
+                                                                       : "Scene is full");
+        break;
+    case ACT_SHOW_ASSETS:
+        active_tab = 0;
+        set_status("ASSETS: click a mesh tile to add it");
         break;
     case ACT_SHUTDOWN:
         request_power(POWER_SHUTDOWN);
@@ -386,7 +439,7 @@ static void run_action(enum action a)
         request_power(POWER_REBOOT);
         break;
     case ACT_ADD_EMPTY:
-        set_status(scene_add(scene, OBJECT_EMPTY, 0) >= 0 ? "Empty created" : "Scene is full");
+        set_status(scene_add(scene, OBJECT_EMPTY, -1) >= 0 ? "Empty created" : "Scene is full");
         break;
     case ACT_AI_FOCUS:
         focus = FOCUS_AI;
@@ -585,6 +638,69 @@ static void ai_move(struct scene_object *o, struct tokens *t, int pos)
     describe_position(o);
 }
 
+static void list_materials(const char *intro)
+{
+    char line[400];
+    int n = k_format(line, sizeof(line), "%s", intro);
+    for (int i = 0; i < scene_material_count(scene); i++) {
+        n += k_format(line + n, sizeof(line) - (size_t)n, " %s", scene->materials[i].name);
+    }
+    ai_reply(line);
+}
+
+static void list_meshes(const char *intro)
+{
+    char line[200];
+    int n = k_format(line, sizeof(line), "%s", intro);
+    for (int i = 0; i < mesh_count(); i++) {
+        n += k_format(line + n, sizeof(line) - (size_t)n, " %s", mesh_get(i)->name);
+    }
+    if (mesh_count() == 0) k_format(line + n, sizeof(line) - (size_t)n, " (none loaded)");
+    ai_reply(line);
+}
+
+static int axis_word(const char *w)
+{
+    if (k_streq(w, "x")) return 0;
+    if (k_streq(w, "y")) return 1;
+    if (k_streq(w, "z")) return 2;
+    return -1;
+}
+
+static void ai_color(struct scene_object *o, struct tokens *t, int pos)
+{
+    char msg[128];
+    if (pos >= t->count) {
+        ai_reply("Name a material, e.g. 'color red' or 'material gold'.");
+        return;
+    }
+    const char *w = t->word[pos];
+    if (o->kind == OBJECT_LIGHT) {
+        for (int i = 0; i < PALETTE_COUNT; i++) {
+            if (k_streq(w, palette[i].name) || (k_streq(w, "grey") && k_streq(palette[i].name, "gray"))) {
+                o->light_color = palette[i].value;
+                k_format(msg, sizeof(msg), "%s is now %s.", o->name, palette[i].name);
+                ai_reply(msg);
+                return;
+            }
+        }
+        ai_reply("Light colors: blue orange green red yellow purple white gray cyan pink");
+        return;
+    }
+    if (!is_surface(o)) {
+        ai_reply("Empties have no material.");
+        return;
+    }
+    int m = scene_find_material(scene, w);
+    if (m < 0) {
+        list_materials("Unknown material. Materials:");
+        return;
+    }
+    o->material = m;
+    k_format(msg, sizeof(msg), "%s now uses %s.", o->name, scene->materials[m].name);
+    ai_reply(msg);
+}
+
 static void ai_execute(const char *raw)
 {
     static const char *const v_help[] = {"help", "?", "commands", 0};
@@ -594,8 +710,14 @@ static void ai_execute(const char *raw)
     static const char *const v_select[] = {"select", "pick", "choose", 0};
     static const char *const v_move[] = {"move", "translate", "put", "place", 0};
     static const char *const v_scale[] = {"scale", "size", "resize", 0};
-    static const char *const v_spin[] = {"spin", "rotate", 0};
+    static const char *const v_spin[] = {"spin", 0};
+    static const char *const v_rotate[] = {"rotate", "turn", 0};
+    static const char *const v_stretch[] = {"stretch", 0};
     static const char *const v_color[] = {"color", "colour", "paint", 0};
+    static const char *const v_material[] = {"material", "mat", 0};
+    static const char *const v_rough[] = {"roughness", "rough", 0};
+    static const char *const v_metal[] = {"metallic", "metal", 0};
+    static const char *const v_intensity[] = {"intensity", "brightness", 0};
     static const char *const v_shutdown[] = {"shutdown", "exit", "quit", "poweroff", "halt", 0};
     static const char *const v_reboot[] = {"restart", "reboot", 0};
 
@@ -628,16 +750,30 @@ static void ai_execute(const char *raw)
     }
     if (word_is(verb, v_create)) {
         const char *kind = t.count > 1 ? t.word[1] : "cube";
+        if (k_streq(kind, "mesh") && t.count > 2) kind = t.word[2];
+        int mesh = mesh_find(kind);
         if (k_streq(kind, "cube") || k_streq(kind, "box")) run_action(ACT_ADD_CUBE);
         else if (k_streq(kind, "sphere") || k_streq(kind, "ball")) run_action(ACT_ADD_SPHERE);
         else if (k_streq(kind, "empty")) run_action(ACT_ADD_EMPTY);
+        else if (k_streq(kind, "light") || k_streq(kind, "lamp")) run_action(ACT_ADD_LIGHT);
+        else if (mesh >= 0) add_mesh_object(mesh);
         else {
-            ai_reply("I can create: cube, sphere, empty.");
+            list_meshes("I can create: cube, sphere, empty, light, or a mesh:");
             return;
         }
         struct scene_object *created = scene_selected(scene);
         k_format(msg, sizeof(msg), "Created %s.", created ? created->name : "nothing");
         ai_reply(msg);
+        return;
+    }
+    if (k_streq(verb, "list") && t.count > 1 &&
+        (k_streq(t.word[1], "materials") || k_streq(t.word[1], "material"))) {
+        list_materials("Materials:");
+        return;
+    }
+    if (k_streq(verb, "list") && t.count > 1 &&
+        (k_streq(t.word[1], "meshes") || k_streq(t.word[1], "mesh") || k_streq(t.word[1], "assets"))) {
+        list_meshes("Meshes loaded from boot modules:");
         return;
     }
     if (k_streq(verb, "list")) {
@@ -679,6 +815,8 @@ static void ai_execute(const char *raw)
 
     int known = word_is(verb, v_delete) || word_is(verb, v_dup) || word_is(verb, v_move) ||
                 word_is(verb, v_scale) || word_is(verb, v_spin) || word_is(verb, v_color) ||
+                word_is(verb, v_rotate) || word_is(verb, v_stretch) || word_is(verb, v_material) ||
+                word_is(verb, v_rough) || word_is(verb, v_metal) || word_is(verb, v_intensity) ||
                 k_streq(verb, "rename");
     if (!known) {
         ai_reply("I don't understand that yet. Type 'help' for commands.");
@@ -719,16 +857,59 @@ static void ai_execute(const char *raw)
         } else {
             ai_reply("Usage: spin [name] <-16..16>");
         }
-    } else if (word_is(verb, v_color)) {
-        int found = 0;
-        for (int i = 0; pos < t.count && i < PALETTE_COUNT; i++) {
-            if (k_streq(t.word[pos], palette[i].name) ||
-                (k_streq(t.word[pos], "grey") && k_streq(palette[i].name, "gray"))) {
-                o->color = palette[i].value;
-                found = 1;
-            }
+    } else if (word_is(verb, v_color) || word_is(verb, v_material)) {
+        ai_color(o, &t, pos);
+    } else if (word_is(verb, v_rough) || word_is(verb, v_metal)) {
+        int rough = word_is(verb, v_rough);
+        if (!is_surface(o)) {
+            ai_reply("Only cubes, spheres and meshes have materials.");
+        } else if (pos < t.count && token_number(t.word[pos], &value) && value >= 0 && value <= 100) {
+            struct material *mat = &scene->materials[o->material];
+            if (rough) mat->roughness = value;
+            else mat->metallic = value;
+            k_format(msg, sizeof(msg), "%s %s set to %d (shared by objects using it).", mat->name,
+                     rough ? "roughness" : "metallic", value);
+            ai_reply(msg);
+        } else {
+            ai_reply(rough ? "Usage: roughness [name] <0..100>" : "Usage: metallic [name] <0..100>");
         }
-        ai_reply(found ? "Color updated." : "Colors: blue orange green red yellow purple white gray cyan pink");
+    } else if (word_is(verb, v_intensity)) {
+        if (o->kind != OBJECT_LIGHT) {
+            ai_reply("Select a light first, e.g. 'select light_4'.");
+        } else if (pos < t.count && token_number(t.word[pos], &value) && value >= 0 && value <= 300) {
+            o->intensity = value;
+            k_format(msg, sizeof(msg), "%s intensity set to %d.", o->name, value);
+            ai_reply(msg);
+        } else {
+            ai_reply("Usage: intensity [name] <0..300>");
+        }
+    } else if (word_is(verb, v_rotate)) {
+        int axis = pos < t.count ? axis_word(t.word[pos]) : -1;
+        if (axis >= 0) pos++;
+        else axis = 1;
+        if (pos < t.count && token_number(t.word[pos], &value)) {
+            int units = ((value % 360) + 360) % 360 * 256 / 360;
+            if (axis == 0) o->pitch = units;
+            else if (axis == 1) o->angle = units;
+            else o->roll = units;
+            k_format(msg, sizeof(msg), "%s rotated to %d degrees about %c.", o->name, value, 'X' + axis);
+            ai_reply(msg);
+        } else {
+            ai_reply("Usage: rotate [name] [x|y|z] <degrees>");
+        }
+    } else if (word_is(verb, v_stretch)) {
+        int axis = pos < t.count ? axis_word(t.word[pos]) : -1;
+        if (axis >= 0 && pos + 1 < t.count && token_number(t.word[pos + 1], &value) && value >= 10 &&
+            value <= 1000) {
+            int before = scene_half_height(o);
+            o->stretch[axis] = value;
+            if (axis == 1 && is_surface(o)) o->y += scene_half_height(o) - before;
+            k_format(msg, sizeof(msg), "%s stretch is now %d/%d/%d.", o->name, o->stretch[0],
+                     o->stretch[1], o->stretch[2]);
+            ai_reply(msg);
+        } else {
+            ai_reply("Usage: stretch [name] x|y|z <10..1000>");
+        }
     } else {
         /* Preserve the user's original casing for the new name. */
         const char *name = k_skip_spaces(raw);
@@ -813,41 +994,106 @@ static void handle_hierarchy_click(int x, int y)
     }
 }
 
-/* Property rows: position x/y/z, scale, spin, color. */
-#define PROP_ROWS 7
+/* ---------- Properties ---------- */
+
+enum prop_id {
+    P_POS_X,
+    P_POS_Y,
+    P_POS_Z,
+    P_SCALE,
+    P_STRETCH,
+    P_ROT_X,
+    P_ROT_Y,
+    P_ROT_Z,
+    P_SPIN,
+    P_MATERIAL,
+    P_ROUGHNESS,
+    P_METALLIC,
+    P_INTENSITY,
+    P_LIGHT_COLOR,
+    P_COUNT,
+};
+
+static const char *prop_labels[P_COUNT] = {
+    "Position X", "Position Y", "Position Z", "Scale",     "Stretch",   "Rotation X", "Rotation Y",
+    "Rotation Z", "Spin",       "Material",   "Roughness", "Metallic",  "Intensity",  "Light color",
+};
+
+#define PROP_MAX_ROWS 12
+#define PROP_ROW_H 20
+
+/* Rows shown depend on the object kind: lights have no transform scale or material. */
+static int prop_rows(const struct scene_object *o, enum prop_id *rows)
+{
+    int n = 0;
+    rows[n++] = P_POS_X;
+    rows[n++] = P_POS_Y;
+    rows[n++] = P_POS_Z;
+    if (o->kind == OBJECT_LIGHT) {
+        rows[n++] = P_INTENSITY;
+        rows[n++] = P_LIGHT_COLOR;
+        return n;
+    }
+    rows[n++] = P_SCALE;
+    rows[n++] = P_STRETCH;
+    rows[n++] = P_ROT_X;
+    rows[n++] = P_ROT_Y;
+    rows[n++] = P_ROT_Z;
+    rows[n++] = P_SPIN;
+    if (is_surface(o)) {
+        rows[n++] = P_MATERIAL;
+        rows[n++] = P_ROUGHNESS;
+        rows[n++] = P_METALLIC;
+    }
+    return n;
+}
+
+static int prop_row_y(int row)
+{
+    return r_props.y + HEADER_H + 30 + row * PROP_ROW_H;
+}
+
 static struct rect prop_minus(int row)
 {
-    return (struct rect){r_props.x + r_props.w - 74, r_props.y + HEADER_H + 34 + row * 22, 22, 18};
+    return (struct rect){r_props.x + r_props.w - 74, prop_row_y(row), 22, 17};
 }
 
 static struct rect prop_plus(int row)
 {
-    return (struct rect){r_props.x + r_props.w - 44, r_props.y + HEADER_H + 34 + row * 22, 22, 18};
+    return (struct rect){r_props.x + r_props.w - 44, prop_row_y(row), 22, 17};
 }
 
-static void adjust_property(struct scene_object *o, int row, int dir)
+static int clamp_int(int v, int lo, int hi)
 {
-    switch (row) {
-    case 0: o->x += dir * 20; break;
-    case 1: o->y += dir * 20; break;
-    case 2: o->z += dir * 20; break;
-    case 3:
-        o->scale += dir * 10;
-        if (o->scale < 10) o->scale = 10;
-        if (o->scale > 300) o->scale = 300;
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+static void adjust_property(struct scene_object *o, enum prop_id id, int dir)
+{
+    struct material *mat = &scene->materials[o->material];
+    switch (id) {
+    case P_POS_X: o->x += dir * 20; break;
+    case P_POS_Y: o->y += dir * 20; break;
+    case P_POS_Z: o->z += dir * 20; break;
+    case P_SCALE: o->scale = clamp_int(o->scale + dir * 10, 5, 300); break;
+    case P_ROT_X: o->pitch = (o->pitch + dir * 8) & 255; break;
+    case P_ROT_Y: o->angle = (o->angle + dir * 8) & 255; break;
+    case P_ROT_Z: o->roll = (o->roll + dir * 8) & 255; break;
+    case P_SPIN: o->spin = clamp_int(o->spin + dir, -16, 16); break;
+    case P_MATERIAL: {
+        int count = scene_material_count(scene);
+        o->material = (o->material + dir + count) % count;
         break;
-    case 4: o->angle = (o->angle + dir * 8) & 255; break;
-    case 5:
-        o->spin += dir;
-        if (o->spin < -16) o->spin = -16;
-        if (o->spin > 16) o->spin = 16;
-        break;
-    case 6: {
+    }
+    case P_ROUGHNESS: mat->roughness = clamp_int(mat->roughness + dir * 5, 0, 100); break;
+    case P_METALLIC: mat->metallic = clamp_int(mat->metallic + dir * 5, 0, 100); break;
+    case P_INTENSITY: o->intensity = clamp_int(o->intensity + dir * 10, 0, 300); break;
+    case P_LIGHT_COLOR: {
         int idx = 0;
         for (int i = 0; i < PALETTE_COUNT; i++) {
-            if (palette[i].value == o->color) idx = i;
+            if (palette[i].value == o->light_color) idx = i;
         }
-        o->color = palette[(idx + dir + PALETTE_COUNT) % PALETTE_COUNT].value;
+        o->light_color = palette[(idx + dir + PALETTE_COUNT) % PALETTE_COUNT].value;
         break;
     }
     default:
@@ -855,18 +1101,36 @@ static void adjust_property(struct scene_object *o, int row, int dir)
     }
 }
 
+static int prop_has_buttons(enum prop_id id)
+{
+    return id != P_STRETCH;
+}
+
 static void handle_props_click(int x, int y)
 {
     struct scene_object *o = scene_selected(scene);
     if (o == 0) return;
-    for (int row = 0; row < PROP_ROWS; row++) {
+    enum prop_id rows[PROP_MAX_ROWS];
+    int n = prop_rows(o, rows);
+    for (int row = 0; row < n; row++) {
+        if (!prop_has_buttons(rows[row])) {
+            /* Clicking the stretch value resets it. */
+            struct rect value = {r_props.x + 120, prop_row_y(row), 110, 17};
+            if (rect_contains(value, x, y) && rows[row] == P_STRETCH) {
+                int before = scene_half_height(o);
+                o->stretch[0] = o->stretch[1] = o->stretch[2] = 100;
+                if (is_surface(o)) o->y += scene_half_height(o) - before;
+                set_status("Stretch reset");
+            }
+            continue;
+        }
         if (rect_contains(prop_minus(row), x, y)) {
-            adjust_property(o, row, -1);
-            klog("UI property row %d -", row);
+            adjust_property(o, rows[row], -1);
+            klog("UI property %s -", prop_labels[rows[row]]);
         }
         if (rect_contains(prop_plus(row), x, y)) {
-            adjust_property(o, row, 1);
-            klog("UI property row %d +", row);
+            adjust_property(o, rows[row], 1);
+            klog("UI property %s +", prop_labels[rows[row]]);
         }
     }
 }
@@ -881,6 +1145,32 @@ static struct rect tile_rect(int i)
     return (struct rect){r_tabs.x + 12 + i * 112, r_tabs.y + 34, 100, 100};
 }
 
+#define ASSET_FIXED_TILES 4
+
+static int asset_tile_count(void)
+{
+    int n = ASSET_FIXED_TILES + mesh_count();
+    while (n > 0 && tile_rect(n - 1).x + tile_rect(n - 1).w > r_tabs.x + r_tabs.w) n--;
+    return n;
+}
+
+static struct rect mat_tile_rect(int i)
+{
+    return (struct rect){r_tabs.x + 12 + i * 82, r_tabs.y + 34, 76, 100};
+}
+
+static void apply_paint_material(void)
+{
+    struct scene_object *o = scene_selected(scene);
+    klog("UI paint material %s", scene->materials[paint_material].name);
+    if (o != 0 && is_surface(o) && current_tool != TOOL_PAINT) {
+        o->material = paint_material;
+        set_status("Material applied");
+    } else {
+        set_status("Paint material set - use the Paint tool to apply it");
+    }
+}
+
 static void handle_tabs_click(int x, int y)
 {
     for (int i = 0; i < TAB_COUNT; i++) {
@@ -890,21 +1180,19 @@ static void handle_tabs_click(int x, int y)
         }
     }
     if (active_tab == 0) {
-        if (rect_contains(tile_rect(0), x, y)) run_action(ACT_ADD_CUBE);
-        if (rect_contains(tile_rect(1), x, y)) run_action(ACT_ADD_SPHERE);
-        if (rect_contains(tile_rect(2), x, y)) run_action(ACT_ADD_EMPTY);
-    } else if (active_tab == 1) {
-        struct scene_object *o = scene_selected(scene);
-        for (int i = 0; i < PALETTE_COUNT; i++) {
+        for (int i = 0; i < asset_tile_count(); i++) {
             if (!rect_contains(tile_rect(i), x, y)) continue;
-            paint_color = palette[i].value;
-            klog("UI paint color %s", palette[i].name);
-            if (o != 0 && current_tool != TOOL_PAINT) {
-                o->color = palette[i].value;
-                set_status("Material applied");
-            } else {
-                set_status("Paint color set - click objects to paint");
-            }
+            if (i == 0) run_action(ACT_ADD_CUBE);
+            else if (i == 1) run_action(ACT_ADD_SPHERE);
+            else if (i == 2) run_action(ACT_ADD_EMPTY);
+            else if (i == 3) run_action(ACT_ADD_LIGHT);
+            else add_mesh_object(i - ASSET_FIXED_TILES);
+        }
+    } else if (active_tab == 1) {
+        for (int i = 0; i < scene_material_count(scene); i++) {
+            if (!rect_contains(mat_tile_rect(i), x, y)) continue;
+            paint_material = i;
+            apply_paint_material();
         }
     }
 }
@@ -966,12 +1254,8 @@ static void handle_toolbar_click(int x, int y)
     }
     if (rect_contains(tool_rect(PLAY_INDEX), x, y)) toggle_play();
     if (rect_contains(paint_swatch_rect(), x, y)) {
-        int idx = 0;
-        for (int i = 0; i < PALETTE_COUNT; i++) {
-            if (palette[i].value == paint_color) idx = i;
-        }
-        paint_color = palette[(idx + 1) % PALETTE_COUNT].value;
-        klog("UI paint color %s", palette[(idx + 1) % PALETTE_COUNT].name);
+        paint_material = (paint_material + 1) % scene_material_count(scene);
+        klog("UI paint material %s", scene->materials[paint_material].name);
     }
 }
 
@@ -982,11 +1266,43 @@ static void begin_orbit(int x, int y)
     last_mouse_y = y;
 }
 
+static enum gizmo_mode gizmo_mode_for_tool(void)
+{
+    switch (current_tool) {
+    case TOOL_MOVE: return GIZMO_MOVE;
+    case TOOL_ROTATE: return GIZMO_ROTATE;
+    case TOOL_SCALE: return GIZMO_SCALE;
+    default: return GIZMO_NONE;
+    }
+}
+
+static void start_object_drag(int x, int y, int handle)
+{
+    struct scene_object *o = scene_selected(scene);
+    if (o == 0) return;
+    dragging = DRAG_OBJECT;
+    drag_handle = handle;
+    drag_start_mouse_x = x;
+    drag_start_mouse_y = y;
+    drag_start = *o;
+    drag_vx = drag_vy = 0;
+    drag_len = 0;
+    if (handle >= 0 && handle <= 2) render_gizmo_drag_vector(handle, x, y, &drag_vx, &drag_vy, &drag_len);
+}
+
 static void handle_viewport_press(int x, int y)
 {
     if (current_tool == TOOL_CAMERA) {
         begin_orbit(x, y);
         return;
+    }
+    if (gizmo_mode_for_tool() != GIZMO_NONE && scene_selected(scene) != 0) {
+        int handle = render_gizmo_pick(x, y);
+        if (handle >= 0) {
+            klog("UI gizmo %s handle %d", tool_names[current_tool], handle);
+            start_object_drag(x, y, handle);
+            return;
+        }
     }
     int picked = render_pick(scene, x, y);
     klog("UI viewport pick -> %d (tool %s)", picked, tool_names[current_tool]);
@@ -998,13 +1314,40 @@ static void handle_viewport_press(int x, int y)
     struct scene_object *o = &scene->objects[picked];
 
     if (current_tool == TOOL_PAINT) {
-        o->color = paint_color;
-        set_status("Painted");
+        if (is_surface(o)) {
+            o->material = paint_material;
+            set_status("Painted");
+        } else {
+            set_status("Lights and empties have no material");
+        }
     } else if (current_tool != TOOL_SELECT) {
-        dragging = DRAG_OBJECT;
-        drag_start_mouse_x = x;
-        drag_start_mouse_y = y;
-        drag_start = *o;
+        start_object_drag(x, y, -1);
+    }
+}
+
+/* Drag along a gizmo axis/ring: project the mouse delta onto the handle's screen vector. */
+static void update_handle_drag(struct scene_object *o, int dx, int dy)
+{
+    long len2 = (long)drag_vx * drag_vx + (long)drag_vy * drag_vy;
+    if (len2 < 9) return;
+    long along = (long)dx * drag_vx + (long)dy * drag_vy;
+    int axis = drag_handle;
+    if (current_tool == TOOL_MOVE) {
+        int delta = (int)(along * drag_len / len2);
+        if (axis == 0) o->x = drag_start.x + delta;
+        if (axis == 1) o->y = drag_start.y + delta;
+        if (axis == 2) o->z = drag_start.z + delta;
+    } else if (current_tool == TOOL_ROTATE) {
+        int delta = (int)(along * drag_len / len2);
+        if (axis == 0) o->pitch = (drag_start.pitch + delta) & 255;
+        if (axis == 1) o->angle = (drag_start.angle + delta) & 255;
+        if (axis == 2) o->roll = (drag_start.roll + delta) & 255;
+    } else if (current_tool == TOOL_SCALE) {
+        int start = drag_start.stretch[axis];
+        o->stretch[axis] = clamp_int(start + (int)(start * along / len2), 10, 1000);
+        if (axis == 1 && is_surface(o)) {
+            o->y = drag_start.y - scene_half_height(&drag_start) + scene_half_height(o);
+        }
     }
 }
 
@@ -1018,7 +1361,9 @@ static void update_object_drag(const struct mouse_state *m)
     int dx = m->x - drag_start_mouse_x;
     int dy = m->y - drag_start_mouse_y;
 
-    if (current_tool == TOOL_MOVE) {
+    if (drag_handle >= 0 && drag_handle <= 2) {
+        update_handle_drag(o, dx, dy);
+    } else if (current_tool == TOOL_MOVE) {
         /* Convert screen drag to world units on the ground plane at the camera's yaw. */
         int units_x = dx * scene->camera_distance / r_view.h;
         int units_y = dy * scene->camera_distance / r_view.h;
@@ -1027,14 +1372,17 @@ static void update_object_drag(const struct mouse_state *m)
         o->x = drag_start.x + (units_x * yc - units_y * ys) / 1024;
         o->z = drag_start.z + (-units_x * ys - units_y * yc) / 1024;
     } else if (current_tool == TOOL_ROTATE) {
-        o->angle = (drag_start.angle + dx) & 255;
+        if (o->kind != OBJECT_LIGHT) o->angle = (drag_start.angle + dx) & 255;
     } else if (current_tool == TOOL_SCALE) {
-        int scale = drag_start.scale - dy / 2;
-        if (scale < 5) scale = 5;
-        if (scale > 300) scale = 300;
-        o->scale = scale;
-        /* Keep meshes resting on the same base while scaling. */
-        if (o->kind != OBJECT_EMPTY) o->y = drag_start.y + (scale - drag_start.scale);
+        if (o->kind == OBJECT_LIGHT) {
+            o->intensity = clamp_int(drag_start.intensity - dy, 0, 300);
+            return;
+        }
+        o->scale = clamp_int(drag_start.scale - dy / 2, 5, 300);
+        /* Keep objects resting on the same base while scaling. */
+        if (o->kind != OBJECT_EMPTY) {
+            o->y = drag_start.y - scene_half_height(&drag_start) + scene_half_height(o);
+        }
     }
 }
 
@@ -1261,9 +1609,10 @@ static void draw_toolbar(void)
         }
     }
     struct rect sw = paint_swatch_rect();
-    gfx_fill_rect(sw.x, sw.y, sw.w, sw.h, paint_color);
-    gfx_rect(sw.x, sw.y, sw.w, sw.h, C_BORDER);
-    gfx_text(sw.x + sw.w + 8, r_toolbar.y + (TOOLBAR_H - 8) / 2, "Paint color", C_DIM);
+    render_material_ball(sw.x + sw.w / 2, sw.y + sw.h / 2, sw.h / 2, &scene->materials[paint_material]);
+    char label[40];
+    k_format(label, sizeof(label), "Paint: %s", scene->materials[paint_material].name);
+    gfx_text(sw.x + sw.w + 8, r_toolbar.y + (TOOLBAR_H - 8) / 2, label, C_DIM);
     gfx_hline(0, screen_w - 1, r_toolbar.y + r_toolbar.h - 1, C_BORDER);
 }
 
@@ -1275,7 +1624,13 @@ static void draw_hierarchy(void)
         struct scene_object *o = &scene->objects[i];
         if (!o->used) continue;
         if (i == scene->selected) gfx_fill_rect(r_hier.x + 2, y, r_hier.w - 4, ROW_H, C_SELECT);
-        gfx_fill_rect(r_hier.x + 10, y + 4, 8, 8, o->kind != OBJECT_EMPTY ? o->color : C_DIM);
+        uint32_t swatch = o->kind != OBJECT_EMPTY ? scene_object_color(scene, o) : C_DIM;
+        if (o->kind == OBJECT_LIGHT) {
+            gfx_fill_rect(r_hier.x + 11, y + 5, 6, 6, swatch);
+            gfx_rect(r_hier.x + 9, y + 3, 10, 10, swatch);
+        } else {
+            gfx_fill_rect(r_hier.x + 10, y + 4, 8, 8, swatch);
+        }
         gfx_text(r_hier.x + 26, y + 4, o->name, C_TEXT);
         y += ROW_H;
     }
@@ -1293,14 +1648,23 @@ static void draw_info(void)
     k_format(line, sizeof(line), "Grid %s  Anim %s", scene->show_grid ? "on" : "off",
              scene->animate ? "on" : "off");
     gfx_text(r_info.x + 10, y + 28, line, C_DIM);
-    k_format(line, sizeof(line), "RAM free  %u MiB", (unsigned int)(mm_free_bytes() >> 20));
+    k_format(line, sizeof(line), "Lights %d  Meshes %d", scene_count_kind(scene, OBJECT_LIGHT),
+             scene_count_kind(scene, OBJECT_MESH));
     gfx_text(r_info.x + 10, y + 42, line, C_DIM);
+    k_format(line, sizeof(line), "RAM free  %u MiB", (unsigned int)(mm_free_bytes() >> 20));
+    gfx_text(r_info.x + 10, y + 56, line, C_DIM);
 }
 
 static void draw_viewport(void)
 {
     gfx_vgradient(r_view, rgb(44, 52, 72), rgb(16, 18, 24));
     render_scene(scene, r_view);
+    enum gizmo_mode gizmo = gizmo_mode_for_tool();
+    if (gizmo != GIZMO_NONE && !playing) {
+        const struct mouse_state *m = input_mouse();
+        int hot = dragging == DRAG_OBJECT ? drag_handle : render_gizmo_pick(m->x, m->y);
+        render_gizmo(scene, gizmo, hot);
+    }
 
     gfx_fill_rect(r_view.x, r_view.y, r_view.w, HEADER_H, rgb(30, 33, 42));
     gfx_text(r_view.x + 8, r_view.y + 6, "VIEWPORT  Perspective | Software Rasterizer", C_TEXT);
@@ -1320,11 +1684,15 @@ static void draw_viewport(void)
     }
 }
 
+static void draw_bar(int x, int y, int w, int value, uint32_t color)
+{
+    gfx_fill_rect(x, y, w, 4, rgb(40, 44, 54));
+    gfx_fill_rect(x, y, w * value / 100, 4, color);
+}
+
 static void draw_properties(void)
 {
-    static const char *labels[PROP_ROWS] = {"Position X", "Position Y", "Position Z",
-                                            "Scale", "Rotation", "Spin", "Color"};
-    char value[32];
+    char value[40];
     draw_panel(r_props, "PROPERTIES");
     struct scene_object *o = scene_selected(scene);
     if (o == 0) {
@@ -1332,35 +1700,63 @@ static void draw_properties(void)
         return;
     }
     gfx_text(r_props.x + 10, r_props.y + HEADER_H + 10, o->name, C_ACCENT);
-    gfx_text(r_props.x + r_props.w - 70, r_props.y + HEADER_H + 10,
-             o->kind == OBJECT_CUBE ? "Cube" : o->kind == OBJECT_SPHERE ? "Sphere" : "Empty", C_DIM);
+    const char *kind = scene_kind_name(o);
+    if (o->kind == OBJECT_MESH && mesh_get(o->mesh) != 0) kind = mesh_get(o->mesh)->name;
+    gfx_text(r_props.x + r_props.w - 10 - gfx_text_width(kind), r_props.y + HEADER_H + 10, kind, C_DIM);
 
     const struct mouse_state *m = input_mouse();
-    for (int row = 0; row < PROP_ROWS; row++) {
+    enum prop_id rows[PROP_MAX_ROWS];
+    int n = prop_rows(o, rows);
+    const struct material *mat = &scene->materials[o->material];
+    for (int row = 0; row < n; row++) {
+        enum prop_id id = rows[row];
         struct rect minus = prop_minus(row);
         struct rect plus = prop_plus(row);
         if (minus.y + minus.h > r_props.y + r_props.h) break;
-        int v = 0;
-        switch (row) {
-        case 0: v = o->x; break;
-        case 1: v = o->y; break;
-        case 2: v = o->z; break;
-        case 3: v = o->scale; break;
-        case 4: v = o->angle * 360 / 256; break;
-        case 5: v = o->spin; break;
+        int vx = r_props.x + 120;
+        gfx_text(r_props.x + 10, minus.y + 5, prop_labels[id], C_DIM);
+        gfx_fill_rect(vx, minus.y, 110, 17, rgb(22, 24, 30));
+        value[0] = 0;
+        switch (id) {
+        case P_POS_X: k_format(value, sizeof(value), "%d", o->x); break;
+        case P_POS_Y: k_format(value, sizeof(value), "%d", o->y); break;
+        case P_POS_Z: k_format(value, sizeof(value), "%d", o->z); break;
+        case P_SCALE: k_format(value, sizeof(value), "%d", o->scale); break;
+        case P_STRETCH:
+            k_format(value, sizeof(value), "%d %d %d %%", o->stretch[0], o->stretch[1], o->stretch[2]);
+            break;
+        case P_ROT_X: k_format(value, sizeof(value), "%d deg", o->pitch * 360 / 256); break;
+        case P_ROT_Y: k_format(value, sizeof(value), "%d deg", o->angle * 360 / 256); break;
+        case P_ROT_Z: k_format(value, sizeof(value), "%d deg", o->roll * 360 / 256); break;
+        case P_SPIN: k_format(value, sizeof(value), "%d", o->spin); break;
+        case P_MATERIAL:
+            render_material_ball(vx + 9, minus.y + 8, 7, mat);
+            gfx_text(vx + 22, minus.y + 5, mat->name, C_TEXT);
+            break;
+        case P_ROUGHNESS:
+            k_format(value, sizeof(value), "%d", mat->roughness);
+            draw_bar(vx + 40, minus.y + 7, 64, mat->roughness, rgb(150, 160, 180));
+            break;
+        case P_METALLIC:
+            k_format(value, sizeof(value), "%d", mat->metallic);
+            draw_bar(vx + 40, minus.y + 7, 64, mat->metallic, rgb(230, 190, 90));
+            break;
+        case P_INTENSITY: k_format(value, sizeof(value), "%d", o->intensity); break;
+        case P_LIGHT_COLOR:
+            gfx_fill_rect(vx + 4, minus.y + 3, 50, 11, o->light_color);
+            gfx_rect(vx + 4, minus.y + 3, 50, 11, C_BORDER);
+            break;
         default: break;
         }
-        gfx_text(r_props.x + 10, minus.y + 5, labels[row], C_DIM);
-        if (row == 6) {
-            gfx_fill_rect(r_props.x + 120, minus.y + 2, 60, 14, o->color);
-            gfx_rect(r_props.x + 120, minus.y + 2, 60, 14, C_BORDER);
-        } else {
-            k_format(value, sizeof(value), "%d", v);
-            gfx_fill_rect(r_props.x + 120, minus.y, 110, 18, rgb(22, 24, 30));
-            gfx_text(r_props.x + 126, minus.y + 5, value, C_TEXT);
+        if (value[0]) gfx_text(vx + 6, minus.y + 5, value, C_TEXT);
+        if (prop_has_buttons(id)) {
+            draw_button(minus, "-", rect_contains(minus, m->x, m->y));
+            draw_button(plus, "+", rect_contains(plus, m->x, m->y));
         }
-        draw_button(minus, "-", rect_contains(minus, m->x, m->y));
-        draw_button(plus, "+", rect_contains(plus, m->x, m->y));
+    }
+    int note_y = prop_row_y(n) + 6;
+    if (is_surface(o) && note_y + 8 < r_props.y + r_props.h) {
+        gfx_text(r_props.x + 10, note_y, "Roughness/metallic edit the shared material.", C_DIM);
     }
 }
 
@@ -1397,12 +1793,63 @@ static void draw_ai(void)
     }
 }
 
-static void draw_tile(struct rect r, const char *label, uint32_t swatch, int hot)
+static void draw_tile_frame(struct rect r, const char *label, int hot, int active)
 {
     gfx_fill_rect(r.x, r.y, r.w, r.h, hot ? C_HOVER : C_HEADER);
-    gfx_fill_rect(r.x + 10, r.y + 10, r.w - 20, r.h - 40, swatch);
-    gfx_rect(r.x, r.y, r.w, r.h, C_BORDER);
-    gfx_text(r.x + (r.w - gfx_text_width(label)) / 2, r.y + r.h - 20, label, C_TEXT);
+    gfx_rect(r.x, r.y, r.w, r.h, active ? C_ACCENT : C_BORDER);
+    gfx_text(r.x + (r.w - gfx_text_width(label)) / 2, r.y + r.h - 16, label, C_TEXT);
+}
+
+static void draw_light_icon(int cx, int cy, uint32_t c)
+{
+    for (int i = 0; i < 8; i++) {
+        int dx = icos(i * 32), dy = isin(i * 32);
+        gfx_line(cx + dx * 14 / 1024, cy + dy * 14 / 1024, cx + dx * 22 / 1024, cy + dy * 22 / 1024, c);
+    }
+    gfx_fill_rect(cx - 8, cy - 8, 17, 17, c);
+}
+
+static void draw_asset_tiles(const struct mouse_state *m)
+{
+    for (int i = 0; i < asset_tile_count(); i++) {
+        struct rect t = tile_rect(i);
+        int hot = rect_contains(t, m->x, m->y);
+        const struct mesh *mesh = i >= ASSET_FIXED_TILES ? mesh_get(i - ASSET_FIXED_TILES) : 0;
+        const char *label = i == 0 ? "Cube" : i == 1 ? "Sphere" : i == 2 ? "Empty" : i == 3 ? "Light"
+                                                                                       : mesh->name;
+        draw_tile_frame(t, label, hot, 0);
+        struct rect preview = {t.x + 4, t.y + 4, t.w - 8, t.h - 24};
+        if (i == 2) {
+            int cx = preview.x + preview.w / 2, cy = preview.y + preview.h / 2;
+            gfx_line(cx - 22, cy, cx + 22, cy, rgb(230, 80, 80));
+            gfx_line(cx, cy - 22, cx, cy + 22, rgb(90, 220, 110));
+            gfx_line(cx - 14, cy + 14, cx + 14, cy - 14, rgb(90, 140, 255));
+        } else if (i == 3) {
+            draw_light_icon(preview.x + preview.w / 2, preview.y + preview.h / 2, rgb(255, 226, 120));
+        } else {
+            enum object_kind kind = i == 0 ? OBJECT_CUBE : i == 1 ? OBJECT_SPHERE : OBJECT_MESH;
+            int yaw = hot ? (int)(scene->frame * 2) : 32;
+            render_object_preview(kind, i - ASSET_FIXED_TILES, &scene->materials[i % 10], preview, yaw);
+        }
+    }
+    int hint_x = tile_rect(asset_tile_count()).x + 4;
+    if (hint_x + 200 < r_tabs.x + r_tabs.w) {
+        gfx_text(hint_x, r_tabs.y + 60, "Click a tile to add it.", C_DIM);
+        gfx_text(hint_x, r_tabs.y + 74, "Meshes load from /assets/*.obj", C_DIM);
+    }
+}
+
+static void draw_material_tiles(const struct mouse_state *m)
+{
+    struct scene_object *sel = scene_selected(scene);
+    for (int i = 0; i < scene_material_count(scene); i++) {
+        struct rect t = mat_tile_rect(i);
+        if (t.x + t.w > r_tabs.x + r_tabs.w) break;
+        int in_use = sel != 0 && is_surface(sel) && sel->material == i;
+        draw_tile_frame(t, scene->materials[i].name, rect_contains(t, m->x, m->y), i == paint_material);
+        if (in_use) gfx_rect(t.x + 1, t.y + 1, t.w - 2, t.h - 2, rgb(255, 210, 80));
+        render_material_ball(t.x + t.w / 2, t.y + 40, 28, &scene->materials[i]);
+    }
 }
 
 static void draw_tabs(void)
@@ -1423,20 +1870,13 @@ static void draw_tabs(void)
     }
 
     if (active_tab == 0) {
-        draw_tile(tile_rect(0), "Cube", rgb(70, 150, 255), rect_contains(tile_rect(0), m->x, m->y));
-        draw_tile(tile_rect(1), "Sphere", rgb(240, 120, 60), rect_contains(tile_rect(1), m->x, m->y));
-        draw_tile(tile_rect(2), "Empty", rgb(90, 96, 112), rect_contains(tile_rect(2), m->x, m->y));
-        gfx_text(tile_rect(3).x + 10, tile_rect(3).y + 40, "Click a tile to add it to the scene.", C_DIM);
+        draw_asset_tiles(m);
     } else if (active_tab == 1) {
-        for (int i = 0; i < PALETTE_COUNT; i++) {
-            struct rect t = tile_rect(i);
-            if (t.x + t.w > r_tabs.x + r_tabs.w) break;
-            draw_tile(t, palette[i].name, palette[i].value, rect_contains(t, m->x, m->y));
-        }
+        draw_material_tiles(m);
     } else {
         static const char *placeholder[] = {
             "", "",
-            "Shader graph editor - coming soon (software rasterizer uses flat Lambert shading).",
+            "Shader graph editor - coming soon (renderer uses Blinn-Phong with roughness/metallic).",
             "Audio mixer - coming soon (requires HDA/AC97 driver).",
             "Script console - coming soon (planned: embedded scripting for scene logic).",
         };

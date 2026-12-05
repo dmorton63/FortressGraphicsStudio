@@ -31,9 +31,12 @@ $(KERNEL): $(OBJECTS) kernel.ld
 
 iso: $(ISO)
 
-$(ISO): $(KERNEL) limine.conf limine-bin/source/bin/limine
+ASSETS := $(wildcard assets/*.obj)
+
+$(ISO): $(KERNEL) limine.conf $(ASSETS) limine-bin/source/bin/limine
 	rm -rf build/iso
-	mkdir -p build/iso/boot build/iso/EFI/BOOT
+	mkdir -p build/iso/boot build/iso/EFI/BOOT build/iso/assets
+	cp $(ASSETS) build/iso/assets/
 	cp $(KERNEL) build/iso/boot/graphics-os.elf
 	cp limine.conf build/iso/boot/limine.conf
 	cp limine-bin/source/bin/limine build/iso/boot/limine

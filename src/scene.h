@@ -4,12 +4,24 @@
 #include <stdint.h>
 
 #define SCENE_MAX_OBJECTS 32
+#define SCENE_MAX_MATERIALS 16
 #define SCENE_NAME_LEN 24
+#define MATERIAL_NAME_LEN 16
 
 enum object_kind {
     OBJECT_CUBE,
     OBJECT_EMPTY,
     OBJECT_SPHERE,
+    OBJECT_MESH,
+    OBJECT_LIGHT,
+};
+
+struct material {
+    int used;
+    char name[MATERIAL_NAME_LEN];
+    uint32_t base_color;
+    int roughness; /* 0 (mirror) .. 100 (chalk) */
+    int metallic;  /* 0 (dielectric) .. 100 (metal) */
 };
 
 struct scene_object {
@@ -20,9 +32,17 @@ struct scene_object {
     int y;
     int z;
     int scale;
+    /* Per-axis stretch in percent, applied on top of the uniform scale. */
+    int stretch[3];
     int spin;
-    int angle;
-    uint32_t color;
+    int angle; /* rotation about Y (yaw), 256 units per turn */
+    int pitch; /* rotation about X */
+    int roll;  /* rotation about Z */
+    int material;
+    int mesh;
+    /* Lights only. */
+    uint32_t light_color;
+    int intensity;
     /* Filled in by the renderer for viewport picking. */
     int screen_x;
     int screen_y;
@@ -32,6 +52,7 @@ struct scene_object {
 
 struct scene {
     struct scene_object objects[SCENE_MAX_OBJECTS];
+    struct material materials[SCENE_MAX_MATERIALS];
     int selected;
     int camera_yaw;
     int camera_pitch;
@@ -41,13 +62,26 @@ struct scene {
     unsigned int frame;
 };
 
+#define GRID_Y (-100)
+
 void scene_reset(struct scene *s);
-int scene_add(struct scene *s, enum object_kind kind, uint32_t color);
+int scene_add(struct scene *s, enum object_kind kind, int material);
+int scene_add_mesh(struct scene *s, int mesh, int material);
+int scene_add_light(struct scene *s, uint32_t color, int intensity);
 void scene_delete(struct scene *s, int index);
 int scene_duplicate(struct scene *s, int index);
 int scene_count(const struct scene *s);
+int scene_count_kind(const struct scene *s, enum object_kind kind);
 int scene_find(const struct scene *s, const char *name);
+int scene_find_material(const struct scene *s, const char *name);
+int scene_material_count(const struct scene *s);
 struct scene_object *scene_selected(struct scene *s);
+const struct material *scene_object_material(const struct scene *s, const struct scene_object *o);
+/* Swatch color for UI: material base color, light color, or gray for empties. */
+uint32_t scene_object_color(const struct scene *s, const struct scene_object *o);
+const char *scene_kind_name(const struct scene_object *o);
+/* Half-height of the object along Y (scale * stretch), used to rest it on the grid. */
+int scene_half_height(const struct scene_object *o);
 void scene_animate(struct scene *s);
 
 #endif
