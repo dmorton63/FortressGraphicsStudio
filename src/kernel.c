@@ -316,6 +316,11 @@ static void enable_mouse(void)
     wait_keyboard(); outb(0x60, 0x47);
     wait_keyboard(); outb(0x64, 0xd4);
     wait_keyboard(); outb(0x60, 0xf4);
+    for (int i = 0; i < 100000 && !(inb(0x64) & 1); i++) {
+        __asm__ volatile("pause");
+    }
+    while (inb(0x64) & 1) (void)inb(0x60);
+    mouse_packet_index = 0;
 }
 
 static void poll_ps2(void)
@@ -340,8 +345,10 @@ static void poll_ps2(void)
             if ((int)cursor_y - dy >= 0) cursor_y -= dy;
             if (cursor_y > screen_height) cursor_y = screen_height;
         }
-    } else if (byte == 0x1c || byte == 0x9c) {
+    } else if (byte != 0xfa && byte != 0xff && byte != 0xee &&
+               byte != 0xe0 && byte != 0xe1 && byte != 0xf0) {
         boot_requested = 1;
+        debug_string("KEY");
     }
 }
 
@@ -410,7 +417,6 @@ void kmain(void)
         present();
         poll_ps2();
         for (volatile int i = 0; i < 500000; i++) __asm__ volatile("pause");
-        __asm__ volatile("hlt");
     }
 
     for (;;) {
@@ -423,6 +429,5 @@ void kmain(void)
         frame++;
         poll_ps2();
         for (volatile int i = 0; i < 500000; i++) __asm__ volatile("pause");
-        __asm__ volatile("hlt");
     }
 }
