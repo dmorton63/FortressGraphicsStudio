@@ -2,22 +2,59 @@
 
 A small x86-64 software-rendered operating system built on the Limine protocol.
 
-## Current milestone
+## Fortress Studio
 
-- Limine higher-half kernel entry
-- 32-bit software framebuffer
-- Double-buffered pixel output
-- Perspective 3D cube with rotating pitch and yaw
-- Filled, depth-sorted faces and colored edges
-- PS/2 keyboard and mouse input
-- USB HID implementation boundary
+The OS boots straight into **Fortress Studio**, a 3D editor shell using the
+professional Unreal/Unity-style layout:
+
+```
+ ---------------------------------------------------
+| FILE EDIT CREATE AI BUILD SETTINGS HELP           |
+ ---------------------------------------------------
+|HIERARCHY |                 | PROPERTIES           |
+|----------|    VIEWPORT     |----------------------|
+|SCENE     |                 | AI ASSISTANT         |
+ ---------------------------------------------------
+| ASSETS | MATERIALS | SHADERS | AUDIO | SCRIPTS    |
+ ---------------------------------------------------
+```
+
+- **Menu bar** with dropdowns (new scene, duplicate/delete, create cube/empty,
+  build, grid/animation toggles, camera reset, help)
+- **Hierarchy** – click to select objects
+- **Viewport** – software-rendered perspective scene with a grid, lit
+  back-face-culled cubes and painter sorting. Drag to orbit, click to pick, arrows
+  orbit, `+`/`-` zoom
+- **Properties** – `-`/`+` buttons for position, scale, spin and color
+- **AI Assistant** – local, offline rule-based command interpreter (click the
+  panel or press Tab to type). Try `help`, `create cube`, `move x 50`,
+  `scale 120`, `spin 4`, `color red`, `rename Hero`, `select cube_2`, `list`,
+  `grid off`
+- **Assets / Materials** tabs – click tiles to add objects or apply colors;
+  Shaders, Audio and Scripts are placeholders
+
+Press any key or move the mouse on the splash screen to start.
+
+## Kernel features
+
+- Limine higher-half kernel entry (BIOS and UEFI bootable ISO)
+- Double-buffered 32-bit software framebuffer, 8x8 bitmap font, integer-only 3D
+- Polled PS/2 keyboard (set 1, shift, arrows, Delete) and mouse (buttons + motion)
 - Limine memmap/HHDM page allocator
-- BIOS and UEFI bootable ISO
-- QEMU launch targets
+- USB HID implementation boundary (stub)
 
-Press Enter or move/click a mouse to start the demo. The kernel currently
-uses PS/2 mouse and keyboard emulation while USB xHCI/EHCI HID transport is
-under development.
+## Source layout
+
+| File | Purpose |
+| --- | --- |
+| `src/kernel.c` | Limine requests, init, splash screen, main loop |
+| `src/gfx.c` | Back buffer, clipping, primitives, text, present |
+| `src/render3d.c` | Orbit camera, cube/grid rendering, picking |
+| `src/scene.c` | Scene objects and selection |
+| `src/ui.c` | Studio layout, menus, panels, AI assistant |
+| `src/input.c` | PS/2 keyboard and mouse polling |
+| `src/mm.c` | Physical page allocator |
+| `src/util.c` | Freestanding libc helpers and `k_format` |
 
 ## Build
 
@@ -36,5 +73,8 @@ Use `make run-bios` for the BIOS boot path. The default UEFI ISO path is
 - Replace PS/2 fallback with native xHCI USB HID
 - Add EHCI/UHCI transports
 - Add a software triangle rasterizer and depth buffer
+- 3D panel mode (studio panels as surfaces in the scene)
+- Native asset database and mesh import
+- Connect the AI Assistant to a real model
 - Add webcam capture device support
 - Add voice recognition pipeline

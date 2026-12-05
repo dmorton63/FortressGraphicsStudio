@@ -15,20 +15,19 @@ all: $(KERNEL)
 build:
 	mkdir -p build
 
-build/kernel.o: src/kernel.c include/limine.h | build
+C_SOURCES := $(wildcard src/*.c)
+ASM_SOURCES := $(wildcard src/*.asm)
+OBJECTS := $(patsubst src/%.c,build/%.o,$(C_SOURCES)) \
+           $(patsubst src/%.asm,build/%.asm.o,$(ASM_SOURCES))
+
+build/%.o: src/%.c $(wildcard src/*.h) include/limine.h | build
 	$(CC) $(CFLAGS) -Iinclude -c $< -o $@
 
-build/idt.o: src/idt.c include/limine.h | build
-	$(CC) $(CFLAGS) -Iinclude -c $< -o $@
-
-build/usb_hid.o: src/usb_hid.c include/limine.h | build
-	$(CC) $(CFLAGS) -Iinclude -c $< -o $@
-
-build/interrupt.o: src/interrupt.asm | build
+build/%.asm.o: src/%.asm | build
 	$(AS) -f elf64 $< -o $@
 
-$(KERNEL): build/kernel.o build/idt.o build/usb_hid.o build/interrupt.o kernel.ld
-	$(LD) -nostdlib -static -z noexecstack -T kernel.ld build/kernel.o build/idt.o build/usb_hid.o build/interrupt.o -o $@
+$(KERNEL): $(OBJECTS) kernel.ld
+	$(LD) -nostdlib -static -z noexecstack -T kernel.ld $(OBJECTS) -o $@
 
 iso: $(ISO)
 
