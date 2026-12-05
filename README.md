@@ -68,6 +68,25 @@ make run
 Use `make run-bios` for the BIOS boot path. The default UEFI ISO path is
 `make run`.
 
+## Debug log (serial.log)
+
+`make run` and `make run-bios` redirect COM1 to `serial.log` in the repo root
+(`-serial file:serial.log`). Watch it live with `tail -f serial.log`.
+The kernel logs with `klog()` (`src/serial.c`); every line also goes to the
+QEMU `0xE9` debug port.
+
+Logged events:
+
+- Boot: framebuffer mode, memory, PS/2 controller config, mouse reset/ID and
+  packet size (3-byte standard or 4-byte wheel)
+- `MOUSE raw=.. dx=.. dy=.. -> screen move (..) pos=(..) btn=LMR` for every
+  packet: raw bytes, the mouse's own delta (+dx = right, +dy = up in PS/2
+  terms) and how the cursor actually moved
+- `MOUSE sync-drop` / `overflow-drop` when bytes are discarded
+- `CLICK left|right DOWN|UP at (x,y)` on button changes
+- `UI click ... region=...`, menu selections, picks, property edits, AI commands
+- `KEY scancode=..`
+
 ## Roadmap
 
 - Replace PS/2 fallback with native xHCI USB HID

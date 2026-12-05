@@ -3,6 +3,7 @@
 #include "input.h"
 #include "mm.h"
 #include "render3d.h"
+#include "serial.h"
 #include "util.h"
 
 #define MENU_H 22
@@ -208,6 +209,7 @@ static void help_text(void)
 static void run_action(enum action a)
 {
     struct scene_object *o = scene_selected(scene);
+    klog("UI action %d", (int)a);
     switch (a) {
     case ACT_NONE:
         break;
@@ -293,6 +295,7 @@ static void ai_execute(const char *raw)
     if (n == 0) return;
 
     chat_say("> ", raw, C_TEXT);
+    klog("AI command: %s", raw);
     struct scene_object *o = scene_selected(scene);
     char msg[128];
     int value;
@@ -418,6 +421,7 @@ static int handle_menu_click(int x, int y)
             int item = (y - d.y - 2) / 20;
             if (item >= 0 && item < menus[open_menu].item_count) {
                 enum action a = menus[open_menu].items[item].action;
+                klog("UI menu %s > %s", menus[open_menu].title, menus[open_menu].items[item].label);
                 open_menu = -1;
                 run_action(a);
             }
@@ -430,6 +434,7 @@ static int handle_menu_click(int x, int y)
             int tw = gfx_text_width(menus[i].title) + 12;
             if (x >= tx && x < tx + tw) {
                 open_menu = open_menu == i ? -1 : i;
+                klog("UI menu %s %s", menus[i].title, open_menu == i ? "opened" : "closed");
                 return 1;
             }
         }
@@ -504,8 +509,14 @@ static void handle_props_click(int x, int y)
     struct scene_object *o = scene_selected(scene);
     if (o == 0) return;
     for (int row = 0; row < PROP_ROWS; row++) {
-        if (rect_contains(prop_minus(row), x, y)) adjust_property(o, row, -1);
-        if (rect_contains(prop_plus(row), x, y)) adjust_property(o, row, 1);
+        if (rect_contains(prop_minus(row), x, y)) {
+            adjust_property(o, row, -1);
+            klog("UI property row %d -", row);
+        }
+        if (rect_contains(prop_plus(row), x, y)) {
+            adjust_property(o, row, 1);
+            klog("UI property row %d +", row);
+        }
     }
 }
 
@@ -541,8 +552,23 @@ static void handle_tabs_click(int x, int y)
     }
 }
 
+static const char *region_name(int x, int y)
+{
+    if (rect_contains(r_menu, x, y)) return "menu-bar";
+    if (rect_contains(r_hier, x, y)) return "hierarchy";
+    if (rect_contains(r_info, x, y)) return "scene-info";
+    if (rect_contains(r_view, x, y)) return "viewport";
+    if (rect_contains(r_props, x, y)) return "properties";
+    if (rect_contains(r_ai, x, y)) return "ai-assistant";
+    if (rect_contains(r_tabs, x, y)) return "bottom-tabs";
+    if (rect_contains(r_status, x, y)) return "status-bar";
+    return "none";
+}
+
 static void handle_click(int x, int y)
 {
+    int before = scene->selected;
+    klog("UI click at (%d,%d) region=%s open_menu=%d", x, y, region_name(x, y), open_menu);
     if (handle_menu_click(x, y)) return;
 
     focus = FOCUS_NONE;
@@ -553,13 +579,19 @@ static void handle_click(int x, int y)
         last_mouse_x = x;
         last_mouse_y = y;
         int picked = render_pick(scene, x, y);
+        klog("UI viewport pick -> %d", picked);
         if (picked >= 0) scene->selected = picked;
     } else if (rect_contains(r_props, x, y)) {
         handle_props_click(x, y);
     } else if (rect_contains(r_ai, x, y)) {
         focus = FOCUS_AI;
+        klog("UI ai input focused");
     } else if (rect_contains(r_tabs, x, y)) {
         handle_tabs_click(x, y);
+    }
+    if (scene->selected != before) {
+        struct scene_object *o = scene_selected(scene);
+        klog("UI selected %s", o ? o->name : "(none)");
     }
 }
 

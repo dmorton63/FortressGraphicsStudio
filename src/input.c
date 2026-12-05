@@ -1,4 +1,5 @@
 #include "input.h"
+#include "serial.h"
 #include "util.h"
 
 #define KEY_QUEUE_SIZE 64
@@ -8,8 +9,9 @@ static int bounds_w;
 static int bounds_h;
 static int activity;
 
-static uint8_t packet[3];
+static uint8_t packet[4];
 static int packet_index;
+static int packet_size = 3;
 
 static int key_queue[KEY_QUEUE_SIZE];
 static int key_head;
@@ -49,6 +51,28 @@ static void flush_output(void)
     for (int i = 0; i < 64 && (inb(0x64) & 1); i++) (void)inb(0x60);
 }
 
+static int read_byte_timeout(uint8_t *out)
+{
+    for (int i = 0; i < 2000000; i++) {
+        if (inb(0x64) & 1) {
+            *out = inb(0x60);
+            return 1;
+        }
+        __asm__ volatile("pause");
+    }
+    return 0;
+}
+
+/* Send a byte to the mouse (via 0xD4) and return its ACK, or 0 on timeout. */
+static uint8_t mouse_command(uint8_t command)
+{
+    uint8_t ack = 0;
+    wait_write(); outb(0x64, 0xd4);
+    wait_write(); outb(0x60, command);
+    if (!read_byte_timeout(&ack)) return 0;
+    return ack;
+}
+
 void input_init(int screen_w, int screen_h)
 {
     bounds_w = screen_w;
@@ -58,14 +82,33 @@ void input_init(int screen_w, int screen_h)
 
     wait_write(); outb(0x64, 0xa8);
     wait_write(); outb(0x64, 0x20);
+    for (int i = 0; i < 100000 && !(inb(0x64) & 1); i++) __asm__ volatile("pause");
+    uint8_t old_config = (inb(0x64) & 1) ? inb(0x60) : 0xff;
     flush_output();
     wait_write(); outb(0x64, 0x60);
     wait_write(); outb(0x60, 0x47);
-    wait_write(); outb(0x64, 0xd4);
-    wait_write(); outb(0x60, 0xf4);
-    for (int i = 0; i < 100000 && !(inb(0x64) & 1); i++) __asm__ volatile("pause");
+
+    /* Firmware may leave the mouse in 4-byte wheel mode; reset it and ask. */
+    uint8_t reset_ack = mouse_command(0xff);
+    uint8_t self_test = 0;
+    uint8_t reset_id = 0;
+    (void)read_byte_timeout(&self_test);
+    (void)read_byte_timeout(&reset_id);
+    flush_output();
+    uint8_t defaults_ack = mouse_command(0xf6);
+    uint8_t id_ack = mouse_command(0xf2);
+    uint8_t id = 0;
+    (void)read_byte_timeout(&id);
+    packet_size = (id == 3 || id == 4) ? 4 : 3;
+    uint8_t enable_ack = mouse_command(0xf4);
     flush_output();
     packet_index = 0;
+    klog("INPUT ps2 config old=%x new=47", old_config);
+    klog("INPUT mouse reset ack=%x self-test=%x id=%x defaults ack=%x",
+         reset_ack, self_test, reset_id, defaults_ack);
+    klog("INPUT mouse get-id ack=%x id=%x -> %d-byte packets, enable ack=%x (fa=ok)",
+         id_ack, id, packet_size, enable_ack);
+    klog("INPUT cursor=(%d,%d) bounds=%dx%d", mouse.x, mouse.y, bounds_w, bounds_h);
 }
 
 static void handle_scancode(uint8_t code)
@@ -83,6 +126,7 @@ static void handle_scancode(uint8_t code)
         extended_prefix = 0;
         if (released) return;
         activity = 1;
+        klog("KEY scancode=e0 %x", make);
         switch (make) {
         case 0x48: push_key(KEY_UP); break;
         case 0x50: push_key(KEY_DOWN); break;
@@ -102,6 +146,7 @@ static void handle_scancode(uint8_t code)
     if (released) return;
 
     activity = 1;
+    klog("KEY scancode=%x shift=%d", make, shift_down);
     if (make == 0x3b) {
         push_key(KEY_F1);
         return;
@@ -115,19 +160,28 @@ static void handle_scancode(uint8_t code)
 static void handle_mouse_byte(uint8_t byte)
 {
     if (packet_index == 0) {
-        if ((byte & 0x08) == 0) return;
+        /* Bit 3 is always set and overflow bits are rarely set in a real header. */
+        if ((byte & 0x08) == 0) {
+            klog("MOUSE sync-drop byte=%x (bit3 clear, waiting for packet start)", byte);
+            return;
+        }
         packet[0] = byte;
         packet_index = 1;
         return;
     }
     packet[packet_index++] = byte;
-    if (packet_index < 3) return;
+    if (packet_index < packet_size) return;
     packet_index = 0;
 
-    if ((packet[0] & 0xc0) != 0) return;
+    if ((packet[0] & 0xc0) != 0) {
+        klog("MOUSE overflow-drop raw=%x %x %x", packet[0], packet[1], packet[2]);
+        return;
+    }
 
     int dx = (int)packet[1] - ((packet[0] & 0x10) ? 256 : 0);
     int dy = (int)packet[2] - ((packet[0] & 0x20) ? 256 : 0);
+    int raw_dx = dx;
+    int raw_dy = dy;
     if (dx > 32) dx = 32;
     if (dx < -32) dx = -32;
     if (dy > 32) dy = 32;
@@ -135,8 +189,11 @@ static void handle_mouse_byte(uint8_t byte)
 
     int left = packet[0] & 1;
     int right = (packet[0] >> 1) & 1;
+    int middle = (packet[0] >> 2) & 1;
     if (dx != 0 || dy != 0 || left || right || mouse.left || mouse.right) activity = 1;
 
+    int old_left = mouse.left;
+    int old_right = mouse.right;
     if (left && !mouse.left) mouse.left_pressed = 1;
     if (!left && mouse.left) mouse.left_released = 1;
     mouse.left = left;
@@ -149,10 +206,18 @@ static void handle_mouse_byte(uint8_t byte)
     if (nx >= bounds_w) nx = bounds_w - 1;
     if (ny < 0) ny = 0;
     if (ny >= bounds_h) ny = bounds_h - 1;
-    mouse.dx += nx - mouse.x;
-    mouse.dy += ny - mouse.y;
+    int move_x = nx - mouse.x;
+    int move_y = ny - mouse.y;
+    mouse.dx += move_x;
+    mouse.dy += move_y;
     mouse.x = nx;
     mouse.y = ny;
+
+    klog("MOUSE raw=%x %x %x dx=%d dy=%d -> screen move (%d,%d) pos=(%d,%d) btn=%c%c%c",
+         packet[0], packet[1], packet[2], raw_dx, raw_dy, move_x, move_y, nx, ny,
+         left ? 'L' : '-', middle ? 'M' : '-', right ? 'R' : '-');
+    if (left != old_left) klog("CLICK left %s at (%d,%d)", left ? "DOWN" : "UP", nx, ny);
+    if (right != old_right) klog("CLICK right %s at (%d,%d)", right ? "DOWN" : "UP", nx, ny);
 }
 
 void input_poll(void)

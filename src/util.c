@@ -1,6 +1,7 @@
 #include <stdarg.h>
 
 #include "util.h"
+#include "serial.h"
 
 void *memset(void *dest, int value, size_t count)
 {
@@ -132,11 +133,9 @@ static void emit_unsigned(char *buf, size_t size, size_t *pos, uint64_t value)
     while (n > 0) emit(buf, size, pos, digits[--n]);
 }
 
-int k_format(char *buf, size_t size, const char *fmt, ...)
+int k_vformat(char *buf, size_t size, const char *fmt, va_list args)
 {
-    va_list args;
     size_t pos = 0;
-    va_start(args, fmt);
     for (; *fmt != '\0'; fmt++) {
         if (*fmt != '%') {
             emit(buf, size, &pos, *fmt);
@@ -161,6 +160,18 @@ int k_format(char *buf, size_t size, const char *fmt, ...)
             }
             break;
         }
+        case 'x': {
+            unsigned int v = va_arg(args, unsigned int);
+            char hex[8];
+            int n = 0;
+            do {
+                hex[n++] = "0123456789abcdef"[v & 15];
+                v >>= 4;
+            } while (v != 0);
+            if (n == 1) hex[n++] = '0';
+            while (n > 0) emit(buf, size, &pos, hex[--n]);
+            break;
+        }
         case 'u':
             emit_unsigned(buf, size, &pos, va_arg(args, unsigned int));
             break;
@@ -172,13 +183,20 @@ int k_format(char *buf, size_t size, const char *fmt, ...)
             break;
         }
     }
-    va_end(args);
     if (size > 0) buf[pos < size ? pos : size - 1] = '\0';
     return (int)pos;
 }
 
+int k_format(char *buf, size_t size, const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    int n = k_vformat(buf, size, fmt, args);
+    va_end(args);
+    return n;
+}
+
 void debug_string(const char *text)
 {
-    while (*text != '\0') outb(0xe9, (uint8_t)*text++);
-    outb(0xe9, '\n');
+    klog("%s", text);
 }

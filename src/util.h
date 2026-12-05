@@ -1,6 +1,7 @@
 #ifndef UTIL_H
 #define UTIL_H
 
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -17,8 +18,9 @@ char k_tolower(char c);
 const char *k_skip_spaces(const char *s);
 int k_parse_int(const char *s, int *out);
 
-/* Minimal snprintf: supports %s, %d, %u, %c and %%. */
+/* Minimal snprintf: supports %s, %d, %u, %x (min 2 digits), %c and %%. */
 int k_format(char *buf, size_t size, const char *fmt, ...);
+int k_vformat(char *buf, size_t size, const char *fmt, va_list args);
 
 void outb(uint16_t port, uint8_t value);
 uint8_t inb(uint16_t port);

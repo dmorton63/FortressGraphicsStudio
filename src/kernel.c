@@ -26,6 +26,7 @@ static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARK
 #include "input.h"
 #include "mm.h"
 #include "scene.h"
+#include "serial.h"
 #include "trig.h"
 #include "ui.h"
 #include "util.h"
@@ -79,6 +80,8 @@ static void draw_splash(unsigned int frame)
 
 void kmain(void)
 {
+    serial_init();
+    klog("==== Fortress Studio boot ====");
     debug_string("KMAIN");
     if (framebuffer_request.response == NULL ||
         framebuffer_request.response->framebuffer_count < 1) {
@@ -88,11 +91,13 @@ void kmain(void)
 
     struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
     gfx_init(fb->address, (uint32_t)fb->width, (uint32_t)fb->height, fb->pitch);
-    debug_string("FRAMEBUFFER");
+    klog("FRAMEBUFFER %dx%d pitch=%d bpp=%d", (int)fb->width, (int)fb->height,
+         (int)fb->pitch, (int)fb->bpp);
 
     mm_init(memmap_request.response,
             hhdm_request.response != NULL ? hhdm_request.response->offset : 0);
-    debug_string("MM");
+    klog("MM total=%u MiB free=%u MiB", (unsigned int)(mm_total_bytes() >> 20),
+         (unsigned int)(mm_free_bytes() >> 20));
 
     input_init(gfx_width(), gfx_height());
     debug_string("INPUT");

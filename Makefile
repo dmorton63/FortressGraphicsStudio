@@ -48,10 +48,10 @@ $(ISO): $(KERNEL) limine.conf limine-bin/source/bin/limine
 	limine-bin/source/bin/limine bios-install $(ISO)
 
 run: $(ISO)
-	qemu-system-x86_64 -cdrom $(ISO) -m 512M -boot d -device VGA
+	qemu-system-x86_64 -cdrom $(ISO) -m 512M -boot d -device VGA -serial file:serial.log
 
 run-bios: $(ISO)
-	qemu-system-x86_64 -machine pc -cdrom $(ISO) -m 512M -boot d
+	qemu-system-x86_64 -machine pc -cdrom $(ISO) -m 512M -boot d -serial file:serial.log
 
 clean:
 	rm -rf build
