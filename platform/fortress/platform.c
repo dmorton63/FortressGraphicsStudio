@@ -3,6 +3,42 @@
 #include "gfx.h"
 #include "mm.h"
 #include "power.h"
+#include "util.h"
+
+int platform_scene_file(enum platform_file_action action, struct scene *scene,
+                        char *message, size_t size)
+{
+    (void)action;
+    (void)scene;
+    k_strcpy(message, "File dialogs are not available on Fortress OS.", size);
+    klog("%s", message);
+    return -1;
+}
+
+int platform_ai_configure(char *message, size_t size)
+{
+    k_strcpy(message, "Ollama requires the Windows host. Offline commands still work.", size);
+    klog("%s", message);
+    return 0;
+}
+
+int platform_ai_request(const char *prompt, const struct scene *scene, char *message, size_t size)
+{
+    (void)prompt;
+    (void)scene;
+    return platform_ai_configure(message, size);
+}
+
+int platform_ai_poll(struct ai_response *response)
+{
+    (void)response;
+    return 0;
+}
+
+const char *platform_ai_status(void)
+{
+    return "offline";
+}
 
 const char *platform_name(void)
 {

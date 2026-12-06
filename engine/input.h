@@ -22,6 +22,7 @@ struct mouse_state {
     int y;
     int dx;
     int dy;
+    int wheel; /* Signed wheel detents this frame; positive zooms in. */
     int left;
     int right;
     int left_pressed;

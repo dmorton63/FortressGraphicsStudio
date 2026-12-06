@@ -1,0 +1,146 @@
+#include "ui.h"
+#include "gfx.h"
+#include "input.h"
+#include "platform.h"
+#include "scene.h"
+#include "util.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static struct mouse_state mouse;
+static int key;
+static int has_response;
+static struct ai_response reply;
+static int requests;
+
+void klog(const char *fmt, ...) { (void)fmt; }
+const char *platform_name(void) { return "test"; }
+uint64_t platform_free_memory(void) { return 0; }
+const char *platform_quit_label(void) { return "Exit"; }
+const char *platform_restart_label(void) { return "Restart"; }
+void platform_quit(void) { assert(0); }
+void platform_restart(void) { assert(0); }
+int platform_native_cursor(void) { return 1; }
+const char *platform_ai_status(void) { return "test"; }
+int platform_ai_configure(char *message, size_t size)
+{
+    k_strcpy(message, "Configured", size);
+    return 1;
+}
+int platform_ai_request(const char *prompt, const struct scene *scene, char *message, size_t size)
+{
+    assert(*prompt && scene);
+    requests++;
+    k_strcpy(message, "Waiting", size);
+    return 1;
+}
+int platform_ai_poll(struct ai_response *response)
+{
+    if (!has_response) return 0;
+    *response = reply;
+    has_response = 0;
+    return 1;
+}
+int platform_scene_file(enum platform_file_action action, struct scene *scene, char *message, size_t size)
+{
+    (void)action; (void)scene;
+    k_strcpy(message, "Cancelled", size);
+    return 0;
+}
+const struct mouse_state *input_mouse(void) { return &mouse; }
+int input_next_key(void) { int result = key; key = KEY_NONE; return result; }
+
+static void press(int k)
+{
+    key = k;
+    ui_update();
+}
+
+static void type(const char *text)
+{
+    for (; *text; text++) press(*text);
+    press(KEY_ENTER);
+}
+
+static void click(int x, int y)
+{
+    mouse.x = x; mouse.y = y;
+    mouse.left_pressed = 1;
+    ui_update();
+    mouse.left_pressed = 0;
+}
+
+int main(void)
+{
+    struct scene scene;
+    uint32_t *pixels = calloc(1280 * 800, sizeof(uint32_t));
+    assert(pixels);
+    gfx_init(pixels, 1280, 800, 1280 * 4);
+    scene_reset(&scene);
+    scene.animate = 0;
+    ui_init(&scene);
+    mouse.x = 500; mouse.y = 300; mouse.wheel = 1;
+    ui_update();
+    assert(scene.camera_distance == 560);
+    mouse.wheel = 1000;
+    ui_update();
+    assert(scene.camera_distance == 250);
+    mouse.wheel = -1000;
+    ui_update();
+    assert(scene.camera_distance == 1600);
+    mouse.x = 1100;
+    mouse.wheel = 1;
+    ui_update();
+    assert(scene.camera_distance == 1600);
+    mouse.wheel = 0;
+    scene.camera_distance = 260;
+    press('+');
+    assert(scene.camera_distance == 250);
+    scene.camera_distance = 1590;
+    press('-');
+    assert(scene.camera_distance == 1600);
+
+    int objects = scene_count(&scene);
+    press(KEY_TAB);
+    type("ask create a cube");
+    assert(requests == 1 && scene_count(&scene) == objects);
+    strcpy(reply.message, "Proposed cube");
+    strcpy(reply.commands, "create cube\nmove 100 20 30\n");
+    has_response = 1;
+    ui_update();
+    assert(scene_count(&scene) == objects);
+    type("apply");
+    assert(scene_count(&scene) == objects + 1);
+    assert(scene_selected(&scene)->x == 100 && scene_selected(&scene)->y == 20 &&
+           scene_selected(&scene)->z == 30);
+    type("apply");
+    assert(scene_count(&scene) == objects + 1);
+    type("ask another cube");
+    has_response = 1;
+    ui_update();
+    type("discard");
+    type("apply");
+    assert(scene_count(&scene) == objects + 1);
+
+    type("ask create another cube");
+    click(10, 10);
+    click(10, 30); /* FILE > New Scene while the model request is running. */
+    objects = scene_count(&scene);
+    has_response = 1;
+    ui_update();
+    press(KEY_TAB);
+    type("apply");
+    assert(scene_count(&scene) == objects);
+    scene.objects[10] = scene.objects[0];
+    strcpy(scene.objects[10].name, "Cube_6");
+    int added = scene_add(&scene, OBJECT_CUBE, 0);
+    assert(added >= 0 && !strcmp(scene.objects[added].name, "Cube_7"));
+    assert(scene_find(&scene, "Cube_6") == 10 && scene_find(&scene, "Cube_7") == added);
+    ui_draw();
+    gfx_present();
+    free(pixels);
+    puts("UI host tests passed");
+    return 0;
+}

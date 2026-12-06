@@ -54,6 +54,10 @@ enum action {
     ACT_TOGGLE_ANIM,
     ACT_RESET_CAMERA,
     ACT_HELP_KEYS,
+    ACT_OPEN_SCENE,
+    ACT_SAVE_SCENE,
+    ACT_IMPORT_MESH,
+    ACT_AI_CONFIGURE,
 };
 
 struct menu_item {
@@ -63,17 +67,19 @@ struct menu_item {
 
 struct menu {
     const char *title;
-    struct menu_item items[5];
+    struct menu_item items[7];
     int item_count;
 };
 
 static const struct menu menus[] = {
-    {"FILE", {{"New Scene", ACT_NEW_SCENE}, {"Restart", ACT_REBOOT}, {"Shut Down", ACT_SHUTDOWN},
-              {"About", ACT_ABOUT}}, 4},
+    {"FILE", {{"New Scene", ACT_NEW_SCENE}, {"Open Scene...", ACT_OPEN_SCENE},
+              {"Save Scene...", ACT_SAVE_SCENE}, {"Import OBJ...", ACT_IMPORT_MESH},
+              {"Restart", ACT_REBOOT}, {"Shut Down", ACT_SHUTDOWN}, {"About", ACT_ABOUT}}, 7},
     {"EDIT", {{"Duplicate", ACT_DUPLICATE}, {"Delete", ACT_DELETE}, {"Deselect", ACT_DESELECT}}, 3},
     {"CREATE", {{"Cube", ACT_ADD_CUBE}, {"Sphere", ACT_ADD_SPHERE}, {"Empty", ACT_ADD_EMPTY},
                 {"Light", ACT_ADD_LIGHT}, {"Mesh (Assets)", ACT_SHOW_ASSETS}}, 5},
-    {"AI", {{"Ask Assistant", ACT_AI_FOCUS}, {"Clear Chat", ACT_AI_CLEAR}, {"Commands", ACT_AI_HELP}}, 3},
+    {"AI", {{"Ask Assistant", ACT_AI_FOCUS}, {"Choose Ollama Model...", ACT_AI_CONFIGURE},
+            {"Clear Chat", ACT_AI_CLEAR}, {"Commands", ACT_AI_HELP}}, 4},
     {"BUILD", {{"Build Scene", ACT_BUILD}}, 1},
     {"SETTINGS", {{"Toggle Grid", ACT_TOGGLE_GRID}, {"Toggle Animation", ACT_TOGGLE_ANIM},
                   {"Reset Camera", ACT_RESET_CAMERA}}, 3},
@@ -172,6 +178,9 @@ static uint32_t chat_color[CHAT_LINES];
 static int chat_count;
 static char ai_input[INPUT_LEN];
 static int ai_input_len;
+static char ai_proposal[AI_COMMANDS_SIZE];
+static unsigned int scene_generation;
+static unsigned int ai_generation;
 
 static char status[96];
 
@@ -199,13 +208,19 @@ static void chat_say(const char *prefix, const char *text, uint32_t color)
     if (cols > CHAT_COLS - 1) cols = CHAT_COLS - 1;
     if (cols < 8) cols = 8;
 
-    char full[512];
+    char full[AI_COMMANDS_SIZE + 16];
     k_format(full, sizeof(full), "%s%s", prefix, text);
     const char *p = full;
     while (*p != '\0') {
         int len = (int)k_strlen(p);
         int take = len;
-        if (len > cols) {
+        for (int i = 0; i < take; i++) {
+            if (p[i] == '\n' || p[i] == '\r') {
+                take = i;
+                break;
+            }
+        }
+        if (take > cols) {
             take = cols;
             for (int i = cols; i > cols / 2; i--) {
                 if (p[i] == ' ') {
@@ -219,7 +234,7 @@ static void chat_say(const char *prefix, const char *text, uint32_t color)
         line[take] = '\0';
         chat_push_line(line, color);
         p += take;
-        while (*p == ' ') p++;
+        while (*p == ' ' || *p == '\n' || *p == '\r') p++;
     }
 }
 
@@ -262,7 +277,7 @@ void ui_init(struct scene *s)
     screen_h = gfx_height();
     layout();
     set_status("Ready");
-    ai_reply("Fortress Studio assistant online (local, offline mode).");
+    ai_reply("Offline editor commands ready. Choose a model in the AI menu for Ollama.");
     ai_reply("Type 'help' for commands. Click here to type.");
 }
 
@@ -305,6 +320,10 @@ struct ai_help {
 };
 
 static const struct ai_help ai_help_table[] = {
+    {"ask", "ask <request>", "Asks the chosen local Ollama model. Select a model in the AI menu first.",
+     "ask create a small castle"},
+    {"apply", "apply", "Runs the pending model proposal through the editor command parser.", "apply"},
+    {"discard", "discard", "Discards the pending model proposal without changing the scene.", "discard"},
     {"create", "create cube|sphere|empty|light|<mesh>",
      "Adds a new object and selects it. Meshes are OBJ files loaded at boot (see 'list meshes'). "
      "Also: add, make, new, spawn.",
@@ -408,10 +427,45 @@ static void run_action(enum action a)
         break;
     case ACT_NEW_SCENE:
         scene_reset(scene);
+        playing = 0;
+        dragging = DRAG_NONE;
+        ai_proposal[0] = '\0';
+        scene_generation++;
         set_status("New scene created");
         break;
+    case ACT_OPEN_SCENE:
+    case ACT_SAVE_SCENE:
+    case ACT_IMPORT_MESH: {
+        char message[96];
+        if (playing) {
+            set_status("Stop Play before opening, saving or importing.");
+            break;
+        }
+        enum platform_file_action file_action = a == ACT_OPEN_SCENE ? PLATFORM_OPEN_SCENE :
+                                                a == ACT_SAVE_SCENE ? PLATFORM_SAVE_SCENE :
+                                                                     PLATFORM_IMPORT_MESH;
+        int result = platform_scene_file(file_action, scene, message, sizeof(message));
+        if (result != 0) {
+            set_status(message);
+            if (result < 0) ai_reply(message);
+        }
+        if (result > 0 && a == ACT_OPEN_SCENE) {
+            dragging = DRAG_NONE;
+            focus = FOCUS_NONE;
+            paint_material = 0;
+            ai_proposal[0] = '\0';
+            scene_generation++;
+        }
+        break;
+    }
+    case ACT_AI_CONFIGURE: {
+        char message[128];
+        platform_ai_configure(message, sizeof(message));
+        ai_reply(message);
+        break;
+    }
     case ACT_ABOUT:
-        ai_reply("Fortress Studio 0.1 - a graphics OS on Limine with a software 3D engine.");
+        ai_reply("Fortress Studio 0.1 - a portable software-rendered 3D workstation.");
         set_status("Fortress Studio 0.1");
         break;
     case ACT_DUPLICATE:
@@ -479,7 +533,7 @@ static void run_action(enum action a)
     case ACT_HELP_KEYS:
         ai_reply("Tools: Q select, W move, E rotate, R scale, P paint, C camera, "
                  "Space play/stop. Drag empty space to orbit. Arrows orbit, +/- zoom, "
-                 "Delete removes, Esc closes menus, Tab focuses the AI box.");
+                 "Wheel over viewport zooms. Delete removes, Esc closes menus, Tab focuses the AI box.");
         break;
     }
 }
@@ -742,6 +796,50 @@ static void ai_execute(const char *raw)
     int value;
     int pos = 1;
 
+    if (k_streq(verb, "apply")) {
+        if (!ai_proposal[0]) {
+            ai_reply("No pending proposal.");
+        } else if (playing) {
+            ai_reply("Stop Play before applying a proposal.");
+        } else {
+            char commands[AI_COMMANDS_SIZE];
+            k_strcpy(commands, ai_proposal, sizeof(commands));
+            ai_proposal[0] = '\0';
+            char *line = commands;
+            while (*line) {
+                char *end = line;
+                while (*end && *end != '\n') end++;
+                char separator = *end;
+                *end = '\0';
+                ai_execute(line);
+                if (!separator) break;
+                line = end + 1;
+            }
+            ai_reply("Proposal processed. See command results above.");
+        }
+        return;
+    }
+    if (k_streq(verb, "discard")) {
+        ai_proposal[0] = '\0';
+        ai_reply("Proposal discarded.");
+        return;
+    }
+    if (k_streq(verb, "ask")) {
+        char message[128];
+        const char *prompt = k_skip_spaces(raw);
+        while (*prompt && *prompt != ' ') prompt++;
+        prompt = k_skip_spaces(prompt);
+        if (!*prompt) {
+            ai_reply("Usage: ask <request for the local model>");
+        } else if (platform_ai_request(prompt, scene, message, sizeof(message))) {
+            ai_generation = scene_generation;
+            ai_proposal[0] = '\0';
+            ai_reply(message);
+        } else {
+            ai_reply(message);
+        }
+        return;
+    }
     if (word_is(verb, v_help)) {
         if (t.count > 1) help_command(t.word[1]);
         else help_list();
@@ -828,7 +926,7 @@ static void ai_execute(const char *raw)
                 word_is(verb, v_rough) || word_is(verb, v_metal) || word_is(verb, v_intensity) ||
                 k_streq(verb, "rename");
     if (!known) {
-        ai_reply("I don't understand that yet. Type 'help' for commands.");
+        ai_reply("Use 'ask <request>' for Ollama, or 'help' for offline commands.");
         return;
     }
 
@@ -1617,8 +1715,8 @@ static void handle_key(int key)
     case KEY_DOWN: if (scene->camera_pitch > -20) scene->camera_pitch -= 2; break;
     case KEY_DELETE: run_action(ACT_DELETE); break;
     case '\t': focus = FOCUS_AI; break;
-    case '+': case '=': if (scene->camera_distance > 250) scene->camera_distance -= 40; break;
-    case '-': if (scene->camera_distance < 1600) scene->camera_distance += 40; break;
+    case '+': case '=': scene->camera_distance = clamp_int(scene->camera_distance - 40, 250, 1600); break;
+    case '-': scene->camera_distance = clamp_int(scene->camera_distance + 40, 250, 1600); break;
     case KEY_F1: run_action(ACT_HELP_KEYS); break;
     case ' ': toggle_play(); break;
     default:
@@ -1632,6 +1730,24 @@ static void handle_key(int key)
 void ui_update(void)
 {
     const struct mouse_state *m = input_mouse();
+    struct ai_response response;
+    if (platform_ai_poll(&response)) {
+        ai_reply(response.message);
+        if (response.commands[0]) {
+            if (ai_generation != scene_generation) {
+                ai_reply("Scene changed while waiting; proposal discarded. Ask again.");
+            } else {
+                k_strcpy(ai_proposal, response.commands, sizeof(ai_proposal));
+                ai_reply(response.commands);
+                ai_reply("Type 'apply' to run these commands, or 'discard'.");
+            }
+        }
+    }
+    if (m->wheel && open_menu < 0 && rect_contains(r_view, m->x, m->y)) {
+        int steps = clamp_int(m->wheel, -40, 40);
+        scene->camera_distance = clamp_int(scene->camera_distance - steps * 40, 250, 1600);
+        klog("UI zoom distance %d", scene->camera_distance);
+    }
 
     if (m->left_pressed) handle_click(m->x, m->y);
     if (!m->left && dragging == DRAG_PROP) {
@@ -1954,7 +2070,8 @@ static void draw_properties(void)
 static void draw_ai(void)
 {
     draw_panel(r_ai, "AI ASSISTANT");
-    gfx_text(r_ai.x + r_ai.w - 74, r_ai.y + 6, "offline", C_DIM);
+    const char *ai_status = platform_ai_status();
+    gfx_text(r_ai.x + r_ai.w - gfx_text_width(ai_status) - 10, r_ai.y + 6, ai_status, C_DIM);
 
     int top = r_ai.y + HEADER_H + 6;
     int bottom = r_ai_input.y - 6;

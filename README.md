@@ -83,7 +83,10 @@ layout:
 
 Each host implements `engine/platform.h` (`klog`, platform name, free memory,
 quit/restart and their menu labels, native cursor) and `engine/input.h`
-(mouse state, key queue, per-frame reset). It then drives the engine:
+(mouse state including wheel detents, key queue, per-frame reset). File dialogs
+and asynchronous AI requests also go through `platform.h`; Fortress OS reports
+these hosted services as unavailable while retaining its offline commands.
+It then drives the engine:
 `gfx_init` → load meshes → `scene_reset` → `ui_init`, then each frame
 `ui_update` → `ui_draw` → `gfx_present` → copy the frame to the screen.
 The engine keeps integer-only maths so it still builds for the kernel
@@ -94,11 +97,64 @@ The engine keeps integer-only maths so it still builds for the kernel
 - Resizable Win32 window; the frame is shown with `StretchDIBits`, at an
   integer pixel scale on high-DPI screens when it fits
 - Uses the Windows cursor; mouse, buttons (with capture while dragging) and
-  keyboard come from window messages
+  keyboard come from window messages. Wheel up/down over the viewport zooms
+  in/out; partial wheel deltas accumulate until a full detent. Zoom is bounded
+  to 250..1600 camera units, including the existing +/- keyboard controls
 - Pinned to 60 fps with `QueryPerformanceCounter`
 - File → Exit closes the app; Restart Studio relaunches it
 - Debug log: `studio.log` next to the EXE (the Windows version of
   `serial.log`), also sent to `OutputDebugString`
+
+### Local Ollama assistant
+
+Run Ollama on **Windows** at `http://127.0.0.1:11434`. Install a model with
+Ollama if needed (for example `ollama pull llama3.2`), then choose
+**AI → Choose Ollama Model...**. One installed model is selected automatically;
+multiple models appear in a chooser. Select a model again after restarting
+Studio. Requests use WinHTTP on a worker thread, so rendering and input continue
+while the model loads or responds. This connection is local-only, with no cloud
+provider, API key or automatic redirect to another endpoint.
+
+The existing offline editor commands still work directly. Prefix model requests
+with `ask`, for example:
+
+```text
+ask create a red cube at position 100 20 0
+apply
+```
+
+Ollama receives a textual summary of objects, selection, available materials and
+meshes, plus your request. Structured replies contain an answer and up to 16
+complete editor commands. The host validates a bounded command allowlist and
+numeric ranges; there is no shell, scripting, file access or power command in
+that allowlist. Commands are displayed as a proposal and **never run until you
+type `apply`**. Type `discard` to cancel. Review the proposed commands against
+the current selection before applying; model output can still be mistaken.
+New/Open Scene invalidates proposals from the previous scene. Stop Play before
+applying a proposal. Errors appear in chat and `studio.log`; rejected model
+output is also recorded there for debugging. The bitmap-font UI is ASCII-only.
+
+### Scene files and mesh import
+
+Use **FILE → Save Scene... / Open Scene...** for `.fscene` files. The versioned,
+little-endian format includes objects, editable transforms, lights, shared
+materials, selection, camera, grid/animation settings and the entire normalized
+mesh pool. It does not save transient picking data, animation frame counters or
+Play snapshots. Files are self-contained: original OBJ paths are not required
+when opening on another machine. Opening replaces both the scene and mesh pool.
+Corrupt or incompatible files leave the current scene untouched. Saving uses a
+temporary file beside the destination and replaces it only after a successful
+write/flush. Stop Play before opening, saving or importing.
+
+**FILE → Import OBJ...** opens a Windows file dialog, loads the mesh and adds a
+selected mesh object. Unicode file paths are supported; mesh names are shortened
+to 15 lowercase ASCII characters, replacing non-identifier characters with
+underscores. If that name already exists, rename the source file
+before importing. Engine limits remain 32 objects, 8 meshes, 4096 vertices and
+4096 faces **across the mesh pool**; scene files are limited to 64 KiB, OBJ files
+to 16 MiB. Invalid OBJ records or exhausted pools reject the import without
+partially adding geometry. Meshes are centered and normalized, not imported in
+their original world-space scale.
 
 ## Fortress OS host (`platform/fortress`)
 
@@ -148,7 +204,8 @@ make run-win   # launch it (works directly from WSL)
 ```
 
 Copy the `build/win` folder anywhere on Windows and run `FortressStudio.exe`.
-It is statically linked, so no DLLs are needed.
+It is statically linked, so no extra runtime DLLs are needed beyond Windows'
+system libraries.
 
 ### Fortress OS ISO
 
@@ -160,7 +217,22 @@ make run
 ```
 
 Use `make run-bios` for the BIOS boot path. The default UEFI ISO path is
-`make run`. `make` with no target builds both the ISO and the EXE.
+`make run`. `make` with no target builds the kernel and EXE; `make iso` packages
+the bootable image.
+
+### Focused validation
+
+```sh
+make test            # scene format, OBJ rejection, AI protocol and UI; ASan/UBSan
+make test-win-files  # Windows save/open/import I/O, with scripted dialog choices
+make test-win-input  # Windows wheel accumulation, fast clicks and focus loss
+make test-ollama     # live Windows Ollama request; requires an installed model
+```
+
+The Windows tests run directly from WSL. The live test exercises the provider,
+validates a cube proposal and verifies that the scene is unchanged before
+approval. The portable UI test covers apply/discard, stale proposals and wheel
+zoom bounds.
 
 ## Fortress OS debug log (serial.log)
 
@@ -185,10 +257,9 @@ Logged events:
 
 ## Roadmap
 
-- AI provider layer: connect the assistant to a local model (Ollama) or cloud
-  APIs through the host's networking (WinHTTP on Windows)
-- Open/save scenes and import meshes from any folder through host file dialogs
-- Mouse-wheel zoom and other host input extras
+- Additional AI providers and richer scene-generation commands (local Ollama
+  through WinHTTP and approval-gated editor commands are implemented)
+- Additional asset formats and larger scene/mesh capacities
 - Linux and macOS hosts (e.g. SDL or native)
 - Add a software triangle rasterizer and depth buffer
 - 3D panel mode (studio panels as surfaces in the scene)

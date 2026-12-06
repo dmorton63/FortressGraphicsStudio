@@ -67,7 +67,6 @@ static struct scene_object *alloc_object(struct scene *s, enum object_kind kind,
         struct scene_object *o = &s->objects[i];
         if (o->used) continue;
         memset(o, 0, sizeof(*o));
-        o->used = 1;
         o->kind = kind;
         o->scale = kind == OBJECT_EMPTY ? 40 : kind == OBJECT_LIGHT ? 20 : 80;
         o->stretch[0] = o->stretch[1] = o->stretch[2] = 100;
@@ -78,6 +77,11 @@ static struct scene_object *alloc_object(struct scene *s, enum object_kind kind,
         o->z = -180 + (int)((name_counter / 5) % 3) * 180;
         o->y = kind == OBJECT_EMPTY ? 0 : kind == OBJECT_LIGHT ? 220 : GRID_Y + o->scale;
         k_format(o->name, sizeof(o->name), "%s_%u", base, name_counter);
+        while (scene_find(s, o->name) >= 0) {
+            name_counter++;
+            k_format(o->name, sizeof(o->name), "%s_%u", base, name_counter);
+        }
+        o->used = 1;
         s->selected = i;
         return o;
     }

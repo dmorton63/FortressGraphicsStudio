@@ -35,4 +35,9 @@ int mesh_count(void);
 const struct mesh *mesh_get(int index);
 int mesh_find(const char *name);
 
+/* Validate/replace the entire pool. Replacement copies geometry and is atomic on
+ * validation failure; input may refer to the current pool. Not thread-safe. */
+int mesh_validate_pool(const struct mesh *items, int count);
+int mesh_replace_pool(const struct mesh *items, int count);
+
 #endif

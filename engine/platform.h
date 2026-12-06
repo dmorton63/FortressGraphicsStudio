@@ -2,6 +2,31 @@
 #define PLATFORM_H
 
 #include <stdint.h>
+#include <stddef.h>
+
+struct scene;
+
+enum platform_file_action {
+    PLATFORM_OPEN_SCENE,
+    PLATFORM_SAVE_SCENE,
+    PLATFORM_IMPORT_MESH,
+};
+
+/* Returns 1 on success, 0 on cancellation, -1 on error; message describes errors. */
+int platform_scene_file(enum platform_file_action action, struct scene *scene,
+                        char *message, size_t size);
+
+#define AI_COMMANDS_SIZE 2048
+struct ai_response {
+    char message[512];
+    char commands[AI_COMMANDS_SIZE];
+};
+
+/* Asynchronous local-model service. Start returns a status message; poll consumes completion. */
+int platform_ai_configure(char *message, size_t size);
+int platform_ai_request(const char *prompt, const struct scene *scene, char *message, size_t size);
+int platform_ai_poll(struct ai_response *response);
+const char *platform_ai_status(void);
 
 /*
  * Services the engine needs from its host. Each platform (Fortress OS kernel,

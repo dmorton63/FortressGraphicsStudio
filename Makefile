@@ -20,9 +20,9 @@ ISO := build/graphics-os.iso
 
 WIN_EXE := build/win/FortressStudio.exe
 WIN_CFLAGS := -std=c17 -O2 -Wall -Wextra -Werror -Iengine
-WIN_LDFLAGS := -mwindows -static -lgdi32 -luser32 -lwinmm
+WIN_LDFLAGS := -mwindows -static -lgdi32 -luser32 -lwinmm -lwinhttp -lcomdlg32
 
-.PHONY: all run run-bios clean iso win run-win
+.PHONY: all run run-bios clean iso win run-win test test-win-files test-win-input test-ollama
 
 all: $(KERNEL) $(WIN_EXE)
 
@@ -77,7 +77,7 @@ run-bios: $(ISO)
 
 win: $(WIN_EXE)
 
-$(WIN_EXE): $(ENGINE_SOURCES) $(ENGINE_HEADERS) $(wildcard platform/win32/*.c) $(ASSETS)
+$(WIN_EXE): $(ENGINE_SOURCES) $(ENGINE_HEADERS) $(wildcard platform/win32/*.[ch]) $(ASSETS)
 	@mkdir -p build/win/assets
 	$(WIN_CC) $(WIN_CFLAGS) $(ENGINE_SOURCES) $(wildcard platform/win32/*.c) -o $@ $(WIN_LDFLAGS)
 	cp $(ASSETS) build/win/assets/
@@ -85,6 +85,39 @@ $(WIN_EXE): $(ENGINE_SOURCES) $(ENGINE_HEADERS) $(wildcard platform/win32/*.c) $
 # From WSL this launches the exe on the Windows desktop.
 run-win: $(WIN_EXE)
 	cd build/win && ./FortressStudio.exe
+
+test:
+	@mkdir -p build/tests
+	$(CC) -std=c17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iengine \
+	    tests/scene_file_test.c engine/scene_file.c engine/scene.c engine/mesh.c engine/util.c -o build/tests/scene-file
+	$(CC) -std=c17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iengine -Iplatform/win32 \
+	    tests/ai_protocol_test.c platform/win32/ai_protocol.c platform/win32/json.c -o build/tests/ai-protocol
+	$(CC) -std=c17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iengine \
+	    tests/ui_host_test.c $(ENGINE_SOURCES) -o build/tests/ui-host
+	build/tests/scene-file
+	build/tests/ai-protocol
+	build/tests/ui-host
+
+test-win-files:
+	@mkdir -p build/tests
+	$(WIN_CC) $(WIN_CFLAGS) -Iplatform/win32 tests/win32_files_test.c \
+	    engine/scene_file.c engine/scene.c engine/mesh.c engine/util.c -o build/tests/win-files.exe -static -lcomdlg32 -luser32
+	build/tests/win-files.exe
+
+test-win-input:
+	@mkdir -p build/tests
+	$(WIN_CC) $(WIN_CFLAGS) -Iplatform/win32 tests/win32_input_test.c $(ENGINE_SOURCES) \
+	    $(filter-out platform/win32/main.c,$(wildcard platform/win32/*.c)) -o build/tests/win-input.exe \
+	    -static -lgdi32 -luser32 -lwinmm -lwinhttp -lcomdlg32
+	build/tests/win-input.exe
+
+# Requires Ollama running on Windows; a chooser appears if multiple models are installed.
+test-ollama:
+	@mkdir -p build/tests
+	$(WIN_CC) $(WIN_CFLAGS) -Iplatform/win32 tests/win32_ai_test.c \
+	    platform/win32/ai.c platform/win32/ai_protocol.c platform/win32/json.c \
+	    engine/scene.c engine/mesh.c engine/util.c -o build/tests/ollama-host.exe -static -lwinhttp -luser32
+	build/tests/ollama-host.exe
 
 clean:
 	rm -rf build

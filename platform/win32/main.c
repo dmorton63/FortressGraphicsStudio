@@ -18,6 +18,7 @@
 #include "scene.h"
 #include "ui.h"
 #include "util.h"
+#include "ai.h"
 
 #define DEFAULT_W 1280
 #define DEFAULT_H 800
@@ -43,6 +44,7 @@ static struct mouse_state mouse;
 static int key_queue[KEY_QUEUE];
 static int key_head;
 static int key_tail;
+static int wheel_remainder;
 
 /* ---------- Platform services ---------- */
 
@@ -133,6 +135,7 @@ void input_end_frame(void)
 {
     mouse.dx = 0;
     mouse.dy = 0;
+    mouse.wheel = 0;
     mouse.left_pressed = 0;
     mouse.left_released = 0;
 }
@@ -251,6 +254,30 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         mouse.right = 0;
         if (!mouse.left) ReleaseCapture();
         return 0;
+    case WM_CAPTURECHANGED:
+        if (mouse.left) {
+            mouse.left_released = 1;
+            mouse.left_pressed = 0;
+        }
+        mouse.left = mouse.right = 0;
+        return 0;
+    case WM_KILLFOCUS:
+        if (mouse.left) mouse.left_released = 1;
+        mouse.left = mouse.right = mouse.left_pressed = 0;
+        mouse.dx = mouse.dy = mouse.wheel = 0;
+        wheel_remainder = 0;
+        key_tail = key_head;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        return 0;
+    case WM_MOUSEWHEEL: {
+        POINT point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        ScreenToClient(hwnd, &point);
+        mouse_moved(MAKELPARAM(point.x, point.y));
+        wheel_remainder += GET_WHEEL_DELTA_WPARAM(wparam);
+        mouse.wheel += wheel_remainder / WHEEL_DELTA;
+        wheel_remainder %= WHEEL_DELTA;
+        return 0;
+    }
     case WM_KEYDOWN:
         switch (wparam) {
         case VK_UP: push_key(KEY_UP); return 0;
@@ -394,6 +421,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
     scene_reset(&studio_scene);
     ui_init(&studio_scene);
     studio_ready = 1;
+    win32_ai_init(window);
     ShowWindow(window, show);
 
     timeBeginPeriod(1);
