@@ -78,12 +78,13 @@ int main(void)
     o->used = 1; o->kind = OBJECT_LIGHT; strcpy(o->name, "Key");
     o->scale = 20; o->stretch[0] = o->stretch[1] = o->stretch[2] = 100;
     o->material = 0; o->mesh = -1; o->light_color = 0xabc123; o->intensity = 300;
+    o->spotlight = 1; o->cone = 45; o->cast_shadows = 0;
 
     n = scene_file_size(&s);
     assert(n && n <= SCENE_FILE_MAX_SIZE);
     assert(!scene_file_encode(&s, file, n - 1, &written) && written == 0);
     assert(scene_file_encode(&s, file, sizeof(file), &written) && written == n);
-    assert(!memcmp(file, "FSCN\1\0\0\0", 8));
+    assert(!memcmp(file, "FSCN\2\0\0\0", 8));
 
     /* Load must replace, not append to, the pool. */
     assert(mesh_replace_pool(0, 0));
@@ -101,11 +102,20 @@ int main(void)
            s.objects[2].roll == 144 && s.objects[2].mesh == 0 &&
            s.objects[2].material == 1);
     assert(s.objects[7].light_color == 0xabc123 && s.objects[7].intensity == 300);
+    assert(s.objects[7].spotlight && s.objects[7].cone == 45 && !s.objects[7].cast_shadows);
     assert(s.materials[0].base_color == 0x123456 && s.materials[0].metallic == 91);
     assert(s.frame == 0 && s.objects[2].screen_x == 0 && !s.objects[2].visible);
     assert(scene_file_encode(&s, snapshot, sizeof(snapshot), &written) && written == n);
     assert(!memcmp(file, snapshot, n));
     before = s;
+    memcpy(bad, file, n - 12);
+    u32(bad + 4, 1);
+    u32(bad + 8, (uint32_t)n - 12);
+    fix_crc(bad, n - 12);
+    assert(scene_file_decode(&s, bad, n - 12));
+    assert(!s.objects[7].spotlight && s.objects[7].cone == 60 && s.objects[7].cast_shadows);
+    assert(scene_file_decode(&s, file, n));
+    unchanged(&s, &before, n);
 
     for (size_t i = 0; i < n; i++) {
         assert(!scene_file_decode(&s, file, i));
@@ -113,7 +123,7 @@ int main(void)
     }
     memcpy(bad, file, n); bad[n - 1] ^= 1;
     assert(!scene_file_decode(&s, bad, n)); unchanged(&s, &before, n);
-    memcpy(bad, file, n); bad[4] = 2;
+    memcpy(bad, file, n); bad[4] = 3;
     assert(!scene_file_decode(&s, bad, n)); unchanged(&s, &before, n);
     memcpy(bad, file, n); bad[n] = 0;
     assert(!scene_file_decode(&s, bad, n + 1)); unchanged(&s, &before, n);
@@ -129,6 +139,9 @@ int main(void)
     reject_field(&s, &before, n, 464, MESH_MAX + 1);
     reject_field(&s, &before, n, 484, MESH_MAX_VERTICES + 1);
     reject_field(&s, &before, n, 492, 1025);     /* half-height */
+    reject_field(&s, &before, n, n - 12, 2);
+    reject_field(&s, &before, n, n - 8, 9);
+    reject_field(&s, &before, n, n - 4, 2);
     memcpy(bad, file, n); memset(bad + 172, 'X', SCENE_NAME_LEN); fix_crc(bad, n);
     assert(!scene_file_decode(&s, bad, n)); unchanged(&s, &before, n);
     memcpy(bad, file, n); bad[496] = 1; bad[497] = 4; fix_crc(bad, n);

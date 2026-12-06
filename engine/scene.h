@@ -43,6 +43,9 @@ struct scene_object {
     /* Lights only. */
     uint32_t light_color;
     int intensity;
+    int spotlight;
+    int cone; /* Full spotlight cone angle in degrees, 10..160. */
+    int cast_shadows;
     /* Filled in by the renderer for viewport picking. */
     int screen_x;
     int screen_y;
@@ -82,6 +85,8 @@ uint32_t scene_object_color(const struct scene *s, const struct scene_object *o)
 const char *scene_kind_name(const struct scene_object *o);
 /* Half-height of the object along Y (scale * stretch), used to rest it on the grid. */
 int scene_half_height(const struct scene_object *o);
+/* Beam axis in world space, scaled by 1024; pitch zero points straight down. */
+void scene_light_direction(const struct scene_object *o, int out[3]);
 void scene_animate(struct scene *s);
 
 #endif

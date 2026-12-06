@@ -4,11 +4,13 @@
 #include <stddef.h>
 #include "scene.h"
 
-/* Version 1: "FSCN", u32 version, total length and CRC-32 of the payload,
+/* Version 2 (also reads version 1): "FSCN", u32 version, total length and CRC-32 of the payload,
  * followed by little-endian 32-bit scene fields, sparse material/object slots,
  * and mesh records with little-endian 16-bit vertices and indices. Names have
  * fixed widths from scene.h/mesh.h, including a terminating NUL. No native
  * structure layout, renderer picking data, or animation frame is stored.
+ * Version 2 appends spotlight mode, full cone angle and shadow toggle for each
+ * used light after the meshes. Version 1 lights load as shadow-casting point lights.
  *
  * Positions are limited to +/-100000, scale 5..300, stretch 10..1000,
  * rotations 0..255, spin -16..16, camera pitch -21..61, distance 210..1639.

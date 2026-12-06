@@ -123,6 +123,8 @@ static int valid_scene(const struct scene *s, int meshes_count)
             !between(o->material, 0, material_count - 1) ||
             (o->kind == OBJECT_MESH ? !between(o->mesh, 0, meshes_count - 1) : o->mesh != -1) ||
             o->light_color > 0xffffffu || !between(o->intensity, 0, 300)) return 0;
+        if (o->kind == OBJECT_LIGHT && (!between(o->spotlight, 0, 1) ||
+            !between(o->cone, 10, 160) || !between(o->cast_shadows, 0, 1))) return 0;
         for (int j = 0; j < 3; j++) if (!between(o->stretch[j], 10, 1000)) return 0;
     }
     return 1;
@@ -166,6 +168,13 @@ static void write_payload(struct stream *w, const struct scene *s, const struct 
         for (int j = 0; j < m->face_count; j++)
             for (int k = 0; k < 4; k++) put16(w, m->faces[j].v[k]);
     }
+    for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
+        const struct scene_object *o = &s->objects[i];
+        if (!o->used || o->kind != OBJECT_LIGHT) continue;
+        put32(w, (uint32_t)o->spotlight);
+        put32(w, (uint32_t)o->cone);
+        put32(w, (uint32_t)o->cast_shadows);
+    }
 }
 
 static int snapshot_meshes(struct mesh *items)
@@ -198,7 +207,7 @@ int scene_file_encode(const struct scene *scene, void *buffer, size_t capacity, 
     if (count < 0) return 0;
     w = (struct stream){buffer, 0, capacity, 0, 1};
     put8(&w, 'F'); put8(&w, 'S'); put8(&w, 'C'); put8(&w, 'N');
-    put32(&w, 1); put32(&w, (uint32_t)size); put32(&w, 0);
+    put32(&w, 2); put32(&w, (uint32_t)size); put32(&w, 0);
     write_payload(&w, scene, items, count);
     if (!w.ok || w.pos != size) return 0;
     w.pos = 12;
@@ -216,8 +225,9 @@ int scene_file_decode(struct scene *scene, const void *buffer, size_t size)
     struct stream r = {0, buffer, size, 0, 1};
     int nv = 0, nf = 0, count;
     if (!scene || !buffer || size < 16 || size > SCENE_FILE_MAX_SIZE) return 0;
-    if (get8(&r) != 'F' || get8(&r) != 'S' || get8(&r) != 'C' || get8(&r) != 'N' ||
-        get32(&r) != 1 || get32(&r) != size) return 0;
+    if (get8(&r) != 'F' || get8(&r) != 'S' || get8(&r) != 'C' || get8(&r) != 'N') return 0;
+    uint32_t version = get32(&r);
+    if ((version != 1 && version != 2) || get32(&r) != size) return 0;
     if (get32(&r) != crc32((const unsigned char *)buffer + 16, size - 16)) return 0;
     memset(&result, 0, sizeof(result));
     result.selected = getint(&r); result.camera_yaw = getint(&r);
@@ -263,6 +273,13 @@ int scene_file_decode(struct scene *scene, const void *buffer, size_t size)
         for (int j = 0; j < m->face_count; j++)
             for (int k = 0; k < 4; k++) faces[nf + j].v[k] = (uint16_t)get16(&r);
         nv += m->vertex_count; nf += m->face_count;
+    }
+    for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
+        struct scene_object *o = &result.objects[i];
+        if (!o->used || o->kind != OBJECT_LIGHT) continue;
+        o->spotlight = version == 2 ? getint(&r) : 0;
+        o->cone = version == 2 ? getint(&r) : 60;
+        o->cast_shadows = version == 2 ? getint(&r) : 1;
     }
     if (!r.ok || r.pos != size || !valid_scene(&result, count) ||
         !mesh_validate_pool(items, count)) return 0;

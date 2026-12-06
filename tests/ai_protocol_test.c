@@ -29,6 +29,9 @@ int main(void)
         "{\"answer\":\"ok\",\"commands\":[\"move 99999999999999999999999 0 0\"]}",
         "{\"answer\":\"ok\",\"commands\":[\"scale 4\"]}",
         "{\"answer\":\"ok\",\"commands\":[\"stretch y 1001\"]}",
+        "{\"answer\":\"ok\",\"commands\":[\"cone 9\"]}",
+        "{\"answer\":\"ok\",\"commands\":[\"light directional\"]}",
+        "{\"answer\":\"ok\",\"commands\":[\"shadows yes\"]}",
         "{\"answer\":\"ok\",\"commands\":[\"move 1 2 3 garbage\"]}",
         "{\"answer\":\"ok\",\"commands\":[\"rotate y 360.0\"]}",
         "{\"answer\":\"ok\",\"commands\":[\"create cube\",false]}",
@@ -51,6 +54,7 @@ int main(void)
     strcat(many, "]}");
     assert(!parse_reply(many, &response));
     assert(parse_reply("{\"answer\":\"Custom mesh\",\"commands\":[\"create custom\"]}", &response));
+    assert(parse_reply("{\"answer\":\"Spotlight\",\"commands\":[\"light spot\",\"cone 45\",\"shadows on\",\"rotate x 30\"]}", &response));
 
     struct json_doc doc;
     char quoted[80], decoded[80];

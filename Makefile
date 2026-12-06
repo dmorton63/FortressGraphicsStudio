@@ -94,9 +94,12 @@ test:
 	    tests/ai_protocol_test.c platform/win32/ai_protocol.c platform/win32/json.c -o build/tests/ai-protocol
 	$(CC) -std=c17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iengine \
 	    tests/ui_host_test.c $(ENGINE_SOURCES) -o build/tests/ui-host
+	$(CC) -std=c17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iengine \
+	    tests/render_lighting_test.c engine/gfx.c engine/scene.c engine/mesh.c engine/util.c -o build/tests/render-lighting
 	build/tests/scene-file
 	build/tests/ai-protocol
 	build/tests/ui-host
+	build/tests/render-lighting
 
 test-win-files:
 	@mkdir -p build/tests

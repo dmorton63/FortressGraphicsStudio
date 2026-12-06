@@ -41,7 +41,8 @@ int main(void)
     assert(!strcmp(platform_ai_status(), "Ollama"));
     scene_reset(&scene);
     before = scene;
-    assert(platform_ai_request("create a red cube at position 100 20 0", &scene, message, sizeof(message)));
+    assert(platform_ai_request("Add one NEW additional red cube at position 100 20 0. Do not edit existing objects.",
+                               &scene, message, sizeof(message)));
     assert(!platform_ai_request("second request", &scene, message, sizeof(message)));
     assert(!strcmp(platform_ai_status(), "busy"));
     response = wait_for_response();
@@ -49,6 +50,15 @@ int main(void)
     puts(response.commands);
     assert(response.commands[0]);
     assert(strstr(response.commands, "create cube\n"));
+    assert(!memcmp(&scene, &before, sizeof(scene)));
+    assert(platform_ai_request("Select Light_4 and make it a spotlight with a 45 degree cone and shadows off.",
+                               &scene, message, sizeof(message)));
+    response = wait_for_response();
+    puts(response.message);
+    puts(response.commands);
+    assert(strstr(response.commands, "light spot\n"));
+    assert(strstr(response.commands, "cone 45\n"));
+    assert(strstr(response.commands, "shadows off\n"));
     assert(!memcmp(&scene, &before, sizeof(scene)));
     puts("Real Windows Ollama integration passed (scene unchanged before approval)");
     return 0;

@@ -9,6 +9,9 @@
 #define MAX_LIGHTS 8
 #define RING_STEPS 32
 #define GIZMO_PIXELS 90
+#define GROUND_EXTENT 400
+/* One 6.25-unit square per texel, shared by all eight light masks. */
+#define GROUND_RES 128
 
 struct camera {
     int ys, yc;
@@ -40,6 +43,10 @@ struct light_hit {
 struct light {
     struct view_point pos;
     int rgb[3];
+    int direction[3];
+    int spotlight;
+    int cone_cos;
+    const struct scene_object *object;
 };
 
 struct xform {
@@ -54,6 +61,8 @@ static struct view_point mesh_view[MESH_MAX_VERTICES];
 
 static struct light lights[MAX_LIGHTS];
 static int light_count;
+static uint8_t ground_mask[GROUND_RES * GROUND_RES];
+static uint32_t ground_color[GROUND_RES * GROUND_RES];
 
 static struct camera last_camera;
 static int have_camera;
@@ -201,8 +210,8 @@ static void draw_world_line(const struct camera *c, int x0, int y0, int z0,
         struct view_point *out = a.z >= NEAR_Z ? &b : &a;
         int t_num = in->z - NEAR_Z;
         int t_den = in->z - out->z;
-        out->x = in->x + (out->x - in->x) * t_num / t_den;
-        out->y = in->y + (out->y - in->y) * t_num / t_den;
+        out->x = in->x + (int)((int64_t)(out->x - in->x) * t_num / t_den);
+        out->y = in->y + (int)((int64_t)(out->y - in->y) * t_num / t_den);
         out->z = NEAR_Z;
     }
     int sx0, sy0, sx1, sy1;
@@ -213,7 +222,7 @@ static void draw_world_line(const struct camera *c, int x0, int y0, int z0,
 
 static void draw_grid(const struct camera *c)
 {
-    const int extent = 400;
+    const int extent = GROUND_EXTENT;
     const int step = 50;
     for (int i = -extent; i <= extent; i += step) {
         uint32_t color = i == 0 ? rgb(90, 100, 130) : rgb(52, 58, 76);
@@ -323,6 +332,7 @@ static int gather_lights(struct view_point p, const int v[3], struct light_hit *
         const struct light *L = &lights[i];
         int dist = normalize3(L->pos.x - p.x, L->pos.y - p.y, L->pos.z - p.z, hits[i].l);
         int att = 1024 * 1000 / (1000 + dist);
+        if (L->spotlight && -dot3(L->direction, hits[i].l) < L->cone_cos) att = 0;
         for (int ch = 0; ch < 3; ch++) hits[i].rgb[ch] = L->rgb[ch] * att / 1024;
     }
     return light_count;
@@ -339,10 +349,10 @@ static int emit_face(const struct camera *c, const struct view_point *v, int n,
         if (!project(c, v[k], &sp[k][0], &sp[k][1])) return count;
     }
     /* Back-face cull via signed screen-space area (clockwise = front). */
-    long area = 0;
+    int64_t area = 0;
     for (int k = 0; k < n; k++) {
         int j = (k + 1) % n;
-        area += (long)sp[k][0] * sp[j][1] - (long)sp[j][0] * sp[k][1];
+        area += (int64_t)sp[k][0] * sp[j][1] - (int64_t)sp[j][0] * sp[k][1];
     }
     if (area <= 0) return count;
 
@@ -454,6 +464,218 @@ static int collect_object(const struct camera *c, const struct scene_object *o,
     return count;
 }
 
+/* Shadow polygons are clipped in world space before projection. A bit per
+ * light unions every face and every caster, so overlapping faces never darken
+ * the same light twice. */
+struct shadow_point { int64_t x, y, z; };
+static struct shadow_point shadow_vertices[MESH_MAX_VERTICES];
+
+static int shadow_clip(struct shadow_point *p, int n, int axis, int64_t edge, int keep_above)
+{
+    struct shadow_point out[16];
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        struct shadow_point a = p[i], b = p[(i + 1) % n];
+        int64_t av = axis == 0 ? a.x : axis == 1 ? a.y : a.z;
+        int64_t bv = axis == 0 ? b.x : axis == 1 ? b.y : b.z;
+        int ai = keep_above ? av >= edge : av <= edge;
+        int bi = keep_above ? bv >= edge : bv <= edge;
+        if (ai) out[count++] = a;
+        if (ai != bi) {
+            int64_t t = (edge - av) * 16777216 / (bv - av);
+            struct shadow_point q = {
+                a.x + (b.x - a.x) * t / 16777216,
+                a.y + (b.y - a.y) * t / 16777216,
+                a.z + (b.z - a.z) * t / 16777216
+            };
+            if (axis == 0) q.x = edge;
+            else if (axis == 1) q.y = edge;
+            else q.z = edge;
+            out[count++] = q;
+        }
+    }
+    for (int i = 0; i < count; i++) p[i] = out[i];
+    return count;
+}
+
+static void shadow_face(const struct scene_object *light, int bit,
+                        const struct shadow_point *vertices, const int *index, int n)
+{
+    struct shadow_point p[16];
+    for (int i = 0; i < n; i++) p[i] = vertices[index[i]];
+    n = shadow_clip(p, n, 1, GRID_Y, 1);
+    if (!n) return;
+    n = shadow_clip(p, n, 1, light->y - 1, 0);
+    if (n < 3) return;
+    for (int i = 0; i < n; i++) {
+        int64_t den = light->y - p[i].y;
+        p[i].x = light->x + (p[i].x - light->x) * (light->y - GRID_Y) / den;
+        p[i].z = light->z + (p[i].z - light->z) * (light->y - GRID_Y) / den;
+    }
+    n = shadow_clip(p, n, 0, -GROUND_EXTENT, 1);
+    if (n) n = shadow_clip(p, n, 0, GROUND_EXTENT, 0);
+    if (n) n = shadow_clip(p, n, 2, -GROUND_EXTENT, 1);
+    if (n) n = shadow_clip(p, n, 2, GROUND_EXTENT, 0);
+    if (n < 3) return;
+    int64_t minz = p[0].z, maxz = p[0].z;
+    for (int i = 1; i < n; i++) {
+        if (p[i].z < minz) minz = p[i].z;
+        if (p[i].z > maxz) maxz = p[i].z;
+    }
+    int first = (int)((minz + GROUND_EXTENT) * GROUND_RES / (2 * GROUND_EXTENT));
+    int last = (int)((maxz + GROUND_EXTENT) * GROUND_RES / (2 * GROUND_EXTENT));
+    if (last >= GROUND_RES) last = GROUND_RES - 1;
+    for (int row = first; row <= last; row++) {
+        /* World coordinates scaled by GROUND_RES, sampled at texel centers. */
+        int64_t z = (int64_t)(2 * row + 1) * GROUND_EXTENT -
+                    (int64_t)GROUND_EXTENT * GROUND_RES;
+        int64_t left = (int64_t)GROUND_EXTENT * GROUND_RES;
+        int64_t right = -left;
+        for (int i = 0; i < n; i++) {
+            struct shadow_point a = p[i], b = p[(i + 1) % n];
+            int64_t az = a.z * GROUND_RES, bz = b.z * GROUND_RES;
+            if ((z >= az && z < bz) || (z >= bz && z < az)) {
+                int64_t x = a.x * GROUND_RES + (z - az) * (b.x - a.x) / (b.z - a.z);
+                if (x < left) left = x;
+                if (x > right) right = x;
+            }
+        }
+        if (left > right) continue;
+        if (right < -(int64_t)GROUND_EXTENT * GROUND_RES + GROUND_EXTENT) continue;
+        int col0 = (int)((left + (int64_t)GROUND_EXTENT * GROUND_RES +
+                          GROUND_EXTENT - 1) / (2 * GROUND_EXTENT));
+        int col1 = (int)((right + (int64_t)GROUND_EXTENT * GROUND_RES -
+                          GROUND_EXTENT) / (2 * GROUND_EXTENT));
+        if (col0 < 0) col0 = 0;
+        if (col1 >= GROUND_RES) col1 = GROUND_RES - 1;
+        for (int col = col0; col <= col1; col++)
+            ground_mask[row * GROUND_RES + col] |= (uint8_t)bit;
+    }
+}
+
+static void shadow_object(const struct scene_object *o, const struct scene_object *light, int bit)
+{
+    struct xform t;
+    int count, face_count;
+    const struct mesh *mesh = 0;
+    if (o->kind != OBJECT_CUBE && o->kind != OBJECT_SPHERE && o->kind != OBJECT_MESH) return;
+    xform_init(&t, o);
+    if (o->kind == OBJECT_MESH) {
+        mesh = mesh_get(o->mesh);
+        if (!mesh) return;
+        count = mesh->vertex_count;
+        face_count = mesh->face_count;
+    } else if (o->kind == OBJECT_CUBE) {
+        count = 8;
+        face_count = 6;
+    } else {
+        count = (SPHERE_LAT + 1) * SPHERE_LON;
+        face_count = SPHERE_LAT * SPHERE_LON;
+    }
+    for (int i = 0; i < count; i++) {
+        int x, y, z, w[3];
+        if (mesh) {
+            x = mesh->vertices[i].x; y = mesh->vertices[i].y; z = mesh->vertices[i].z;
+        } else if (o->kind == OBJECT_CUBE) {
+            x = cube_vertices[i][0] * 1024;
+            y = cube_vertices[i][1] * 1024;
+            z = cube_vertices[i][2] * 1024;
+        } else {
+            int lat = -64 + (i / SPHERE_LON) * (128 / SPHERE_LAT);
+            int lon = (i % SPHERE_LON) * (256 / SPHERE_LON);
+            x = icos(lat) * icos(lon) / 1024;
+            y = isin(lat);
+            z = icos(lat) * isin(lon) / 1024;
+        }
+        xform_world(&t, x, y, z, w);
+        shadow_vertices[i] = (struct shadow_point){w[0], w[1], w[2]};
+    }
+    for (int f = 0; f < face_count; f++) {
+        int ids[4], n = 4;
+        if (mesh) {
+            for (int j = 0; j < 4; j++) ids[j] = mesh->faces[f].v[j];
+            if (ids[2] == ids[3]) n = 3;
+        } else if (o->kind == OBJECT_CUBE) {
+            for (int j = 0; j < 4; j++) ids[j] = cube_faces[f][j];
+        } else {
+            int row = f / SPHERE_LON, col = f % SPHERE_LON;
+            int next = (col + 1) % SPHERE_LON;
+            ids[0] = row * SPHERE_LON + col;
+            ids[1] = (row + 1) * SPHERE_LON + col;
+            ids[2] = (row + 1) * SPHERE_LON + next;
+            ids[3] = row * SPHERE_LON + next;
+        }
+        shadow_face(light, bit, shadow_vertices, ids, n);
+    }
+}
+
+static void prepare_ground(const struct camera *c, const struct scene *s)
+{
+    for (int i = 0; i < GROUND_RES * GROUND_RES; i++) ground_mask[i] = 0;
+    for (int i = 0; i < light_count; i++) {
+        const struct scene_object *l = lights[i].object;
+        if (!l->cast_shadows || l->intensity <= 0 || l->y <= GRID_Y ||
+            !(l->light_color & 0xffffff)) continue;
+        for (int j = 0; j < SCENE_MAX_OBJECTS; j++) {
+            if (s->objects[j].used) shadow_object(&s->objects[j], l, 1 << i);
+        }
+    }
+    for (int z = 0; z < GROUND_RES; z++) {
+        for (int x = 0; x < GROUND_RES; x++) {
+            int wx = ((2 * x + 1) * GROUND_EXTENT / GROUND_RES) - GROUND_EXTENT;
+            int wz = ((2 * z + 1) * GROUND_EXTENT / GROUND_RES) - GROUND_EXTENT;
+            struct view_point p = to_view(c, wx, GRID_Y, wz);
+            int v[3] = {0, 0, -1024};
+            struct light_hit hits[MAX_LIGHTS];
+            int count = gather_lights(p, v, hits);
+            int normal[3] = {0, c->pc, -c->ps};
+            int value[3] = {42, 45, 54};
+            for (int i = 0; i < count; i++) {
+                if (light_count && (ground_mask[z * GROUND_RES + x] & (1 << i))) continue;
+                int diffuse = dot3(normal, hits[i].l);
+                if (diffuse <= 0) continue;
+                for (int ch = 0; ch < 3; ch++)
+                    value[ch] += 60 * diffuse / 1024 * hits[i].rgb[ch] / 1024;
+            }
+            for (int ch = 0; ch < 3; ch++) if (value[ch] > 255) value[ch] = 255;
+            ground_color[z * GROUND_RES + x] = rgb(value[0], value[1], value[2]);
+        }
+    }
+}
+
+/* Invert the camera ray at GRID_Y, restricting work to the visible viewport.
+ * The near-plane and finite grid extent checks also clip the ground itself. */
+static void draw_ground(const struct camera *c)
+{
+    int x0 = c->viewport.x < 0 ? 0 : c->viewport.x;
+    int y0 = c->viewport.y < 0 ? 0 : c->viewport.y;
+    int x1 = c->viewport.x + c->viewport.w;
+    int y1 = c->viewport.y + c->viewport.h;
+    if (x1 > gfx_width()) x1 = gfx_width();
+    if (y1 > gfx_height()) y1 = gfx_height();
+    int64_t oy = (int64_t)c->distance * c->ps / 1024;
+    int64_t rz = -(int64_t)c->distance * c->pc / 1024;
+    int64_t ox = rz * c->ys / 1024, oz = rz * c->yc / 1024;
+    for (int y = y0; y < y1; y++) {
+        int64_t vy = c->cy - y;
+        int64_t dy = (vy * c->pc - (int64_t)c->focal * c->ps) * 1024;
+        int64_t dz = vy * c->ps + (int64_t)c->focal * c->pc;
+        int64_t height = GRID_Y - oy;
+        if (!dy || (height < 0) != (dy < 0) ||
+            height * 1048576 * c->focal / dy < NEAR_Z) continue;
+        for (int x = x0; x < x1; x++) {
+            int64_t vx = x - c->cx;
+            int64_t wx = ox + height * (vx * c->yc * 1024 + dz * c->ys) / dy;
+            int64_t wz = oz + height * (-vx * c->ys * 1024 + dz * c->yc) / dy;
+            if (wx < -GROUND_EXTENT || wx >= GROUND_EXTENT ||
+                wz < -GROUND_EXTENT || wz >= GROUND_EXTENT) continue;
+            int col = (int)((wx + GROUND_EXTENT) * GROUND_RES / (2 * GROUND_EXTENT));
+            int row = (int)((wz + GROUND_EXTENT) * GROUND_RES / (2 * GROUND_EXTENT));
+            gfx_pixel(x, y, ground_color[row * GROUND_RES + col]);
+        }
+    }
+}
+
 static void sort_faces_far_first(int count)
 {
     for (int gap = count / 2; gap > 0; gap /= 2) {
@@ -525,6 +747,40 @@ static void draw_light(const struct camera *c, const struct scene_object *o, int
     draw_world_line(c, o->x, o->y, o->z, o->x, GRID_Y, o->z, stem);
     draw_world_line(c, o->x - 12, GRID_Y, o->z, o->x + 12, GRID_Y, o->z, stem);
     draw_world_line(c, o->x, GRID_Y, o->z - 12, o->x, GRID_Y, o->z + 12, stem);
+    if (selected && o->spotlight) {
+        int d[3], u[3], v[3];
+        scene_light_direction(o, d);
+        if (d[0] == 0 && d[2] == 0) {
+            u[0] = 1024; u[1] = u[2] = 0;
+        } else {
+            normalize3(d[2], 0, -d[0], u);
+        }
+        normalize3((int64_t)d[1] * u[2] - (int64_t)d[2] * u[1],
+                   (int64_t)d[2] * u[0] - (int64_t)d[0] * u[2],
+                   (int64_t)d[0] * u[1] - (int64_t)d[1] * u[0], v);
+        int cone = o->cone < 10 ? 10 : o->cone > 160 ? 160 : o->cone;
+        int angle = cone * 256 / 720;
+        int end[16][3];
+        for (int i = 0; i < 16; i++) {
+            for (int a = 0; a < 3; a++) {
+                int radial = (u[a] * icos(i * 16) + v[a] * isin(i * 16)) / 1024;
+                int offset = (d[a] * icos(angle) + radial * isin(angle)) / 1024;
+                int origin = a == 0 ? o->x : a == 1 ? o->y : o->z;
+                end[i][a] = origin + offset * 140 / 1024;
+            }
+        }
+        for (int i = 0; i < 16; i++) {
+            int j = (i + 1) & 15;
+            draw_world_line(c, end[i][0], end[i][1], end[i][2],
+                            end[j][0], end[j][1], end[j][2], rgb(255, 210, 60));
+            if ((i & 3) == 0)
+                draw_world_line(c, o->x, o->y, o->z, end[i][0], end[i][1], end[i][2],
+                                rgb(255, 210, 60));
+        }
+        draw_world_line(c, o->x, o->y, o->z, o->x + d[0] * 160 / 1024,
+                        o->y + d[1] * 160 / 1024, o->z + d[2] * 160 / 1024,
+                        rgb(255, 210, 60));
+    }
     if (!o->visible) return;
     int x = o->screen_x;
     int y = o->screen_y;
@@ -565,18 +821,29 @@ void render_scene(struct scene *s, struct rect viewport)
     have_camera = 1;
 
     gfx_set_clip(viewport);
-    if (s->show_grid) draw_grid(&c);
-
     light_count = 0;
     for (int i = 0; i < SCENE_MAX_OBJECTS && light_count < MAX_LIGHTS; i++) {
         const struct scene_object *o = &s->objects[i];
         if (!o->used || o->kind != OBJECT_LIGHT) continue;
         struct light *L = &lights[light_count++];
         L->pos = to_view(&c, o->x, o->y, o->z);
+        L->object = o;
+        L->spotlight = o->spotlight;
+        int direction[3];
+        scene_light_direction(o, direction);
+        struct view_point vd = to_view(&c, direction[0], direction[1], direction[2]);
+        L->direction[0] = vd.x;
+        L->direction[1] = vd.y;
+        L->direction[2] = vd.z - c.distance;
+        int cone = o->cone < 10 ? 10 : o->cone > 160 ? 160 : o->cone;
+        L->cone_cos = icos(cone * 256 / 720);
         L->rgb[0] = (int)((o->light_color >> 16) & 255) * 4 * o->intensity / 100;
         L->rgb[1] = (int)((o->light_color >> 8) & 255) * 4 * o->intensity / 100;
         L->rgb[2] = (int)(o->light_color & 255) * 4 * o->intensity / 100;
     }
+    prepare_ground(&c, s);
+    draw_ground(&c);
+    if (s->show_grid) draw_grid(&c);
 
     int count = 0;
     for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
@@ -703,7 +970,7 @@ void render_gizmo(const struct scene *s, enum gizmo_mode mode, int hot)
     if (s->selected < 0 || s->selected >= SCENE_MAX_OBJECTS) return;
     const struct scene_object *o = &s->objects[s->selected];
     if (!o->used) return;
-    if (o->kind == OBJECT_LIGHT && mode != GIZMO_MOVE) return;
+    if (o->kind == OBJECT_LIGHT && mode == GIZMO_SCALE) return;
 
     const struct camera *c = &last_camera;
     struct view_point center = to_view(c, o->x, o->y, o->z);
@@ -939,6 +1206,7 @@ void render_object_preview(enum object_kind kind, int mesh, const struct materia
     int saved_count = light_count;
     struct light saved = lights[0];
     light_count = 1;
+    lights[0].spotlight = 0;
     lights[0].pos = (struct view_point){-500, 600, 0};
     lights[0].rgb[0] = lights[0].rgb[1] = lights[0].rgb[2] = 1300;
 

@@ -47,8 +47,11 @@ static int command_allowed(const char *text, const struct ai_mesh_names *meshes)
         return count == 4 && number(words[1], -10000, 10000) &&
                number(words[2], -10000, 10000) && number(words[3], -10000, 10000);
     }
-    if (!strcmp(v, "grid") || !strcmp(v, "animate")) {
+    if (!strcmp(v, "grid") || !strcmp(v, "animate") || !strcmp(v, "shadows")) {
         return count == 2 && (!strcmp(words[1], "on") || !strcmp(words[1], "off"));
+    }
+    if (!strcmp(v, "light")) {
+        return count == 2 && (!strcmp(words[1], "point") || !strcmp(words[1], "spot"));
     }
     if (!strcmp(v, "rotate") || !strcmp(v, "stretch")) {
         return count == 3 && strlen(words[1]) == 1 && strchr("xyz", words[1][0]) &&
@@ -60,6 +63,7 @@ static int command_allowed(const char *text, const struct ai_mesh_names *meshes)
     if (!strcmp(v, "spin")) return number(words[1], -16, 16);
     if (!strcmp(v, "roughness") || !strcmp(v, "metallic")) return number(words[1], 0, 100);
     if (!strcmp(v, "intensity")) return number(words[1], 0, 300);
+    if (!strcmp(v, "cone")) return number(words[1], 10, 160);
     return 0;
 }
 

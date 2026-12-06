@@ -2,6 +2,7 @@
 #include "gfx.h"
 #include "mesh.h"
 #include "util.h"
+#include "trig.h"
 
 static unsigned int name_counter;
 
@@ -118,7 +119,17 @@ int scene_add_light(struct scene *s, uint32_t color, int intensity)
     if (o == 0) return -1;
     o->light_color = color;
     o->intensity = intensity;
+    o->cone = 60;
+    o->cast_shadows = 1;
     return (int)(o - s->objects);
+}
+
+void scene_light_direction(const struct scene_object *o, int out[3])
+{
+    int tilt = isin(o->pitch);
+    out[0] = tilt * isin(o->angle) / 1024;
+    out[1] = -icos(o->pitch);
+    out[2] = -tilt * icos(o->angle) / 1024;
 }
 
 void scene_delete(struct scene *s, int index)

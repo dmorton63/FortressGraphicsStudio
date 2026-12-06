@@ -356,6 +356,10 @@ static const struct ai_help ai_help_table[] = {
      "Sets metallic of the object's (shared) material. Also: metal.", "metallic 100"},
     {"intensity", "intensity [name] <0..300>", "Sets a light's brightness. Also: brightness.",
      "intensity 150"},
+    {"light", "light [name] point|spot", "Changes a light between omnidirectional and aimable spotlight.",
+     "light light_4 spot"},
+    {"cone", "cone [name] <10..160>", "Sets the full spotlight cone angle in degrees.", "cone 60"},
+    {"shadows", "shadows [name] on|off", "Enables or disables ground shadows from a light.", "shadows on"},
     {"rename", "rename <new name>", "Renames the selected object.", "rename Hero"},
     {"list", "list [materials|meshes]", "Lists objects, materials or loaded meshes.", "list meshes"},
     {"grid", "grid on|off", "Shows or hides the ground grid.", "grid off"},
@@ -924,7 +928,8 @@ static void ai_execute(const char *raw)
                 word_is(verb, v_scale) || word_is(verb, v_spin) || word_is(verb, v_color) ||
                 word_is(verb, v_rotate) || word_is(verb, v_stretch) || word_is(verb, v_material) ||
                 word_is(verb, v_rough) || word_is(verb, v_metal) || word_is(verb, v_intensity) ||
-                k_streq(verb, "rename");
+                k_streq(verb, "rename") || k_streq(verb, "light") || k_streq(verb, "cone") ||
+                k_streq(verb, "shadows");
     if (!known) {
         ai_reply("Use 'ask <request>' for Ollama, or 'help' for offline commands.");
         return;
@@ -937,7 +942,26 @@ static void ai_execute(const char *raw)
         return;
     }
 
-    if (word_is(verb, v_delete)) {
+    if (k_streq(verb, "light") || k_streq(verb, "cone") || k_streq(verb, "shadows")) {
+        if (o->kind != OBJECT_LIGHT) {
+            ai_reply("Select a light first.");
+        } else if (k_streq(verb, "cone")) {
+            if (pos < t.count && token_number(t.word[pos], &value) && value >= 10 && value <= 160) {
+                o->cone = value;
+                ai_reply("Spotlight cone updated.");
+            } else ai_reply("Usage: cone [name] <10..160>");
+        } else if (k_streq(verb, "light")) {
+            if (pos < t.count && (k_streq(t.word[pos], "point") || k_streq(t.word[pos], "spot"))) {
+                o->spotlight = k_streq(t.word[pos], "spot");
+                ai_reply(o->spotlight ? "Spotlight enabled. Rotate X tilts; Rotate Y changes heading." : "Point light enabled.");
+            } else ai_reply("Usage: light [name] point|spot");
+        } else {
+            if (pos < t.count && (k_streq(t.word[pos], "on") || k_streq(t.word[pos], "off"))) {
+                o->cast_shadows = k_streq(t.word[pos], "on");
+                ai_reply(o->cast_shadows ? "Ground shadows enabled." : "Ground shadows disabled.");
+            } else ai_reply("Usage: shadows [name] on|off");
+        }
+    } else if (word_is(verb, v_delete)) {
         k_format(msg, sizeof(msg), "Deleted %s.", o->name);
         run_action(ACT_DELETE);
         ai_reply(msg);
@@ -1118,12 +1142,16 @@ enum prop_id {
     P_METALLIC,
     P_INTENSITY,
     P_LIGHT_COLOR,
+    P_SPOTLIGHT,
+    P_CONE,
+    P_SHADOWS,
     P_COUNT,
 };
 
 static const char *prop_labels[P_COUNT] = {
     "Position X", "Position Y", "Position Z", "Scale",     "Stretch",   "Rotation X", "Rotation Y",
     "Rotation Z", "Spin",       "Material",   "Roughness", "Metallic",  "Intensity",  "Light color",
+    "Light type", "Cone angle", "Shadows",
 };
 
 #define PROP_MAX_ROWS 12
@@ -1137,8 +1165,13 @@ static int prop_rows(const struct scene_object *o, enum prop_id *rows)
     rows[n++] = P_POS_Y;
     rows[n++] = P_POS_Z;
     if (o->kind == OBJECT_LIGHT) {
+        rows[n++] = P_SPOTLIGHT;
         rows[n++] = P_INTENSITY;
         rows[n++] = P_LIGHT_COLOR;
+        rows[n++] = P_ROT_X;
+        rows[n++] = P_ROT_Y;
+        rows[n++] = P_CONE;
+        rows[n++] = P_SHADOWS;
         return n;
     }
     rows[n++] = P_SCALE;
@@ -1177,7 +1210,8 @@ static int clamp_int(int v, int lo, int hi)
 
 static int prop_is_numeric(enum prop_id id)
 {
-    return id != P_STRETCH && id != P_MATERIAL && id != P_LIGHT_COLOR;
+    return id != P_STRETCH && id != P_MATERIAL && id != P_LIGHT_COLOR &&
+           id != P_SPOTLIGHT && id != P_SHADOWS;
 }
 
 static int deg_from_units(int u)
@@ -1206,6 +1240,7 @@ static int get_prop_value(const struct scene_object *o, enum prop_id id)
     case P_ROUGHNESS: return mat->roughness;
     case P_METALLIC: return mat->metallic;
     case P_INTENSITY: return o->intensity;
+    case P_CONE: return o->cone;
     default: return 0;
     }
 }
@@ -1230,6 +1265,7 @@ static void set_prop_value(struct scene_object *o, enum prop_id id, int v)
     case P_ROUGHNESS: mat->roughness = clamp_int(v, 0, 100); break;
     case P_METALLIC: mat->metallic = clamp_int(v, 0, 100); break;
     case P_INTENSITY: o->intensity = clamp_int(v, 0, 300); break;
+    case P_CONE: o->cone = clamp_int(v, 10, 160); break;
     default: break;
     }
 }
@@ -1247,6 +1283,7 @@ static void prop_steps(enum prop_id id, int *button, int *num, int *den)
     case P_SPIN: *den = 12; break;
     case P_ROUGHNESS: case P_METALLIC: *button = 5; *den = 2; break;
     case P_INTENSITY: *button = 10; break;
+    case P_CONE: *button = 5; break;
     default: break;
     }
 }
@@ -1259,7 +1296,11 @@ static void adjust_property(struct scene_object *o, enum prop_id id, int dir)
         set_prop_value(o, id, get_prop_value(o, id) + dir * button);
         return;
     }
-    if (id == P_MATERIAL) {
+    if (id == P_SPOTLIGHT) {
+        o->spotlight = !o->spotlight;
+    } else if (id == P_SHADOWS) {
+        o->cast_shadows = !o->cast_shadows;
+    } else if (id == P_MATERIAL) {
         int count = scene_material_count(scene);
         o->material = (o->material + dir + count) % count;
     } else if (id == P_LIGHT_COLOR) {
@@ -1628,7 +1669,8 @@ static void update_object_drag(const struct mouse_state *m)
         o->x = drag_start.x + (units_x * yc - units_y * ys) / 1024;
         o->z = drag_start.z + (-units_x * ys - units_y * yc) / 1024;
     } else if (current_tool == TOOL_ROTATE) {
-        if (o->kind != OBJECT_LIGHT) o->angle = (drag_start.angle + dx) & 255;
+        o->angle = (drag_start.angle + dx) & 255;
+        if (o->kind == OBJECT_LIGHT) o->pitch = (drag_start.pitch + dy) & 255;
     } else if (current_tool == TOOL_SCALE) {
         if (o->kind == OBJECT_LIGHT) {
             o->intensity = clamp_int(drag_start.intensity - dy, 0, 300);
@@ -2036,6 +2078,9 @@ static void draw_properties(void)
             draw_bar(vx + 40, minus.y + 7, 64, mat->metallic, rgb(230, 190, 90));
             break;
         case P_INTENSITY: k_format(value, sizeof(value), "%d", o->intensity); break;
+        case P_SPOTLIGHT: k_strcpy(value, o->spotlight ? "Spot" : "Point", sizeof(value)); break;
+        case P_CONE: k_format(value, sizeof(value), "%d deg", o->cone); break;
+        case P_SHADOWS: k_strcpy(value, o->cast_shadows ? "On" : "Off", sizeof(value)); break;
         case P_LIGHT_COLOR:
             gfx_fill_rect(vx + 4, minus.y + 3, 50, 11, o->light_color);
             gfx_rect(vx + 4, minus.y + 3, 50, 11, C_BORDER);
@@ -2060,6 +2105,9 @@ static void draw_properties(void)
     int note_y = prop_row_y(n) + 6;
     if (is_surface(o) && note_y + 8 < r_props.y + r_props.h) {
         gfx_text(r_props.x + 10, note_y, "Roughness/metallic edit the shared material.", C_DIM);
+    } else if (o->kind == OBJECT_LIGHT && note_y + 8 < r_props.y + r_props.h) {
+        gfx_text(r_props.x + 10, note_y, o->spotlight ? "X tilt (0=down); Y heading." :
+                                                     "Point lights shine in all directions.", C_DIM);
     }
     note_y += 14;
     if (note_y + 8 < r_props.y + r_props.h) {

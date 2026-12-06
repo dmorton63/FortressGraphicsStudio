@@ -71,7 +71,9 @@ layout:
 - **Materials** – `struct material { name, base_color, roughness, metallic }`
   shared by objects through an index (`engine/scene.h`)
 - **Lights** – `OBJECT_LIGHT` objects with color and intensity, up to 8 used
-  for shading, listed in the hierarchy as `Light_N`
+  for shading, listed in the hierarchy as `Light_N`. Point lights remain
+  omnidirectional; optional spotlights have editable tilt, heading and cone
+  angle, plus a per-light ground-shadow toggle
 - **Meshes** – Wavefront `.obj` files in `assets/` are parsed by
   `engine/mesh.c` (fixed point, triangles/quads/n-gons, `v/vt/vn` indices).
   On Windows every `assets\*.obj` next to the EXE is loaded at startup. On
@@ -156,6 +158,49 @@ to 16 MiB. Invalid OBJ records or exhausted pools reject the import without
 partially adding geometry. Meshes are centered and normalized, not imported in
 their original world-space scale.
 
+### Aimable lights
+
+Select a light in the hierarchy and change **Light type** from Point to Spot
+(click the value or use either button). Edit **Rotation X** to tilt the beam
+from straight down and **Rotation Y** to change its heading. The Rotate tool
+also supports lights. **Cone angle** is the full beam width in degrees
+(10..160); its value can be scrubbed or typed like other numeric properties.
+Roll does not change a circular spotlight's beam. Point lights ignore aiming
+angles. **Shadows** toggles ground-plane shadows for that light.
+
+The offline command parser and approval-gated Ollama proposals support:
+
+```text
+select light_4
+light spot
+rotate x 45
+rotate y 30
+cone 60
+shadows on
+```
+
+Switch back with `light point`. Saved scene files now use version 2 and retain
+light mode, cone width and shadow settings. Version 1 scenes remain loadable:
+their lights become shadow-casting point lights with a 60-degree cone setting.
+Older Studio builds cannot open version 2 files.
+
+### Ground-plane shadows
+
+The viewport now has a lit ground surface at `GRID_Y`, covering the same
+800-by-800 world-unit area as the grid. Turning grid lines off does not hide the
+ground. Cubes, spheres and loaded meshes cast shadows from their transformed
+geometry, including stretch and rotation. Each light's overlapping faces and
+casters form one shadow mask; other lights still illuminate those regions.
+Disabled, zero-intensity or below-ground lights do not cast ground shadows.
+
+This first implementation uses a **128-by-128 world-space ground mask** to keep
+the integer-only renderer fast on both hosts. Shadow and beam edges can look
+pixelated. Spotlight cutoff is hard-edged and object lighting remains per-face,
+as in the existing flat-shaded renderer. Selected spotlights show a cone and
+aim-axis guide. Shadows fall **only on the finite ground plane**, not on other
+objects; object-to-object shadows, self-shadowing and soft shadows are not yet
+implemented.
+
 ## Fortress OS host (`platform/fortress`)
 
 Press any key or move the mouse on the splash screen to start.
@@ -223,16 +268,18 @@ the bootable image.
 ### Focused validation
 
 ```sh
-make test            # scene format, OBJ rejection, AI protocol and UI; ASan/UBSan
+make test            # scene format, OBJ, AI, UI and lighting/shadows; ASan/UBSan
 make test-win-files  # Windows save/open/import I/O, with scripted dialog choices
 make test-win-input  # Windows wheel accumulation, fast clicks and focus loss
 make test-ollama     # live Windows Ollama request; requires an installed model
 ```
 
 The Windows tests run directly from WSL. The live test exercises the provider,
-validates a cube proposal and verifies that the scene is unchanged before
+validates cube and spotlight proposals and verifies that the scene is unchanged before
 approval. The portable UI test covers apply/discard, stale proposals and wheel
-zoom bounds.
+zoom bounds. Lighting tests cover beam direction, point-light compatibility,
+shadow movement/overlap, multiple-light fill, transformed mesh/sphere casters,
+foreground isolation and camera/light-plane clipping.
 
 ## Fortress OS debug log (serial.log)
 

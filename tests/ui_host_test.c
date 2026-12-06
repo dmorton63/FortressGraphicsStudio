@@ -138,6 +138,22 @@ int main(void)
     int added = scene_add(&scene, OBJECT_CUBE, 0);
     assert(added >= 0 && !strcmp(scene.objects[added].name, "Cube_7"));
     assert(scene_find(&scene, "Cube_6") == 10 && scene_find(&scene, "Cube_7") == added);
+    type("select light_4");
+    type("light spot");
+    type("cone 45");
+    type("rotate x 45");
+    type("shadows off");
+    struct scene_object *light = scene_selected(&scene);
+    assert(light && light->kind == OBJECT_LIGHT && light->spotlight && light->cone == 45 &&
+           light->pitch == 32 && !light->cast_shadows);
+    type("cone 9");
+    assert(light->cone == 45);
+    click(1090, 284); /* Shadow value field toggles without entering numeric editing. */
+    assert(light->cast_shadows);
+    click(1090, 264); /* Cone value field supports typing. */
+    ui_update();
+    type("80");
+    assert(light->cone == 80);
     ui_draw();
     gfx_present();
     free(pixels);

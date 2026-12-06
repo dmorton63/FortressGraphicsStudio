@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 
 #include "ai.h"
 #include "ai_protocol.h"
@@ -26,6 +27,17 @@ static char request_body[16384];
 static struct ai_response completed;
 static char rejected_content[4096];
 static struct ai_mesh_names request_meshes;
+
+static int context_append(char *buffer, size_t capacity, size_t *used, const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    int length = vsnprintf(buffer + *used, capacity - *used, fmt, args);
+    va_end(args);
+    if (length < 0 || (size_t)length >= capacity - *used) return 0;
+    *used += (size_t)length;
+    return 1;
+}
 
 void win32_ai_init(HWND window)
 {
@@ -192,27 +204,32 @@ int platform_ai_request(const char *prompt, const struct scene *scene, char *mes
         return 0;
     }
     char context[8192];
-    int used = snprintf(context, sizeof(context), "Selected object index: %d. Scene objects:\n", scene->selected);
+    size_t used = 0;
+    if (!context_append(context, sizeof(context), &used, "Selected object index: %d. Scene objects:\n", scene->selected)) goto context_full;
     for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
         const struct scene_object *o = &scene->objects[i];
         if (!o->used) continue;
         const struct material *mat = scene_object_material(scene, o);
-        used += snprintf(context + used, sizeof(context) - (size_t)used,
+        if (!context_append(context, sizeof(context), &used,
                          "%d: %s (%s) at %d,%d,%d scale %d material %s\n", i, o->name,
-                         scene_kind_name(o), o->x, o->y, o->z, o->scale, mat ? mat->name : "none");
+                         scene_kind_name(o), o->x, o->y, o->z, o->scale, mat ? mat->name : "none")) goto context_full;
+        if (o->kind == OBJECT_LIGHT && !context_append(context, sizeof(context), &used,
+            "Light type %s intensity %d cone %d tilt %d heading %d shadows %s\n",
+            o->spotlight ? "spot" : "point", o->intensity, o->cone, o->pitch * 360 / 256,
+            o->angle * 360 / 256, o->cast_shadows ? "on" : "off")) goto context_full;
     }
-    used += snprintf(context + used, sizeof(context) - (size_t)used, "Available materials:");
+    if (!context_append(context, sizeof(context), &used, "Available materials:")) goto context_full;
     for (int i = 0; i < SCENE_MAX_MATERIALS; i++) {
-        if (scene->materials[i].used)
-            used += snprintf(context + used, sizeof(context) - (size_t)used, " %s", scene->materials[i].name);
+        if (scene->materials[i].used && !context_append(context, sizeof(context), &used,
+            " %s", scene->materials[i].name)) goto context_full;
     }
-    used += snprintf(context + used, sizeof(context) - (size_t)used, "\nAvailable meshes:");
+    if (!context_append(context, sizeof(context), &used, "\nAvailable meshes:")) goto context_full;
     request_meshes.count = mesh_count();
     for (int i = 0; i < request_meshes.count; i++) {
         k_strcpy(request_meshes.names[i], mesh_get(i)->name, sizeof(request_meshes.names[i]));
-        used += snprintf(context + used, sizeof(context) - (size_t)used, " %s", request_meshes.names[i]);
+        if (!context_append(context, sizeof(context), &used, " %s", request_meshes.names[i])) goto context_full;
     }
-    snprintf(context + used, sizeof(context) - (size_t)used, "\nUser request: %s", prompt);
+    if (!context_append(context, sizeof(context), &used, "\nUser request: %s", prompt)) goto context_full;
 
     char quoted_context[12288], quoted_model[256];
     if (!json_quote(context, quoted_context, sizeof(quoted_context)) ||
@@ -229,8 +246,10 @@ int platform_ai_request(const char *prompt, const struct scene *scene, char *mes
         "No shell, scripts, files, URLs or power commands. Allowed commands only: create cube|sphere|empty|light|MESHNAME; "
         "select OBJECTNAME; move X Y Z (absolute, each -10000..10000); scale 5..300; spin -16..16; "
         "rotate x|y|z -360..360; stretch x|y|z 10..1000; material MATERIALNAME; roughness 0..100; metallic 0..100; "
-        "intensity 0..300; delete; duplicate; grid on|off; animate on|off. "
+        "intensity 0..300; light point|spot; cone 10..160; shadows on|off; delete; duplicate; grid on|off; animate on|off. "
+        "Lights start as point lights. light spot enables aiming; rotate x tilts from straight down, rotate y changes heading. "
         "Use existing object/material/mesh names exactly. create selects the new object. "
+        "When asked to create or add an object, propose create TYPE even if objects of that type already exist. "
         "create takes a lowercase TYPE, never an object name: create cube is valid, create Cube_6 is invalid. "
         "Do not predict the names of newly created objects or select them; create already selects them. "
         "Explicitly select before editing existing objects. Do not invent commands. No explanations in command strings. "
@@ -244,8 +263,8 @@ int platform_ai_request(const char *prompt, const struct scene *scene, char *mes
     static const char command_pattern[] =
         "^(create [a-z0-9_.-]+|select [A-Za-z0-9_.-]+|material [A-Za-z0-9_.-]+|"
         "move -?[0-9]+ -?[0-9]+ -?[0-9]+|"
-        "(scale|spin|roughness|metallic|intensity) -?[0-9]+|"
-        "(rotate|stretch) [xyz] -?[0-9]+|delete|duplicate|(grid|animate) (on|off))$";
+        "(scale|spin|roughness|metallic|intensity|cone) -?[0-9]+|light (point|spot)|"
+        "(rotate|stretch) [xyz] -?[0-9]+|delete|duplicate|(grid|animate|shadows) (on|off))$";
     char quoted_pattern[1024];
     if (!json_quote(command_pattern, quoted_pattern, sizeof(quoted_pattern))) {
         k_strcpy(message, "Could not encode the Ollama command grammar.", size);
@@ -271,6 +290,10 @@ int platform_ai_request(const char *prompt, const struct scene *scene, char *mes
     }
     listing_models = 0;
     return start(message, size);
+context_full:
+    k_strcpy(message, "Scene context is too large for Ollama.", size);
+    klog("%s", message);
+    return 0;
 }
 
 int platform_ai_poll(struct ai_response *response)
