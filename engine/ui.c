@@ -58,6 +58,7 @@ enum action {
     ACT_SAVE_SCENE,
     ACT_IMPORT_MESH,
     ACT_AI_CONFIGURE,
+    ACT_TOGGLE_WIREFRAME,
 };
 
 struct menu_item {
@@ -82,7 +83,7 @@ static const struct menu menus[] = {
             {"Clear Chat", ACT_AI_CLEAR}, {"Commands", ACT_AI_HELP}}, 4},
     {"BUILD", {{"Build Scene", ACT_BUILD}}, 1},
     {"SETTINGS", {{"Toggle Grid", ACT_TOGGLE_GRID}, {"Toggle Animation", ACT_TOGGLE_ANIM},
-                  {"Reset Camera", ACT_RESET_CAMERA}}, 3},
+                  {"Reset Camera", ACT_RESET_CAMERA}, {"Toggle Wireframe", ACT_TOGGLE_WIREFRAME}}, 4},
     {"HELP", {{"Controls", ACT_HELP_KEYS}, {"About", ACT_ABOUT}}, 2},
 };
 #define MENU_COUNT ((int)(sizeof(menus) / sizeof(menus[0])))
@@ -126,6 +127,7 @@ static struct rect r_ai_input;
 
 static int open_menu = -1;
 static int active_tab;
+static int wireframe_view;
 static enum focus focus;
 enum tool {
     TOOL_SELECT,
@@ -527,6 +529,10 @@ static void run_action(enum action a)
     case ACT_TOGGLE_GRID:
         scene->show_grid = !scene->show_grid;
         break;
+    case ACT_TOGGLE_WIREFRAME:
+        wireframe_view = !wireframe_view;
+        set_status(wireframe_view ? "Wireframe view" : "Solid view");
+        break;
     case ACT_TOGGLE_ANIM:
         scene->animate = !scene->animate;
         break;
@@ -537,7 +543,7 @@ static void run_action(enum action a)
     case ACT_HELP_KEYS:
         ai_reply("Tools: Q select, W move, E rotate, R scale, P paint, C camera, "
                  "Space play/stop. Drag empty space to orbit. Arrows orbit, +/- zoom, "
-                 "Wheel over viewport zooms. Delete removes, Esc closes menus, Tab focuses the AI box.");
+                 "Wheel zooms, V toggles wireframe. Delete removes, Esc closes menus, Tab focuses AI.");
         break;
     }
 }
@@ -1760,6 +1766,7 @@ static void handle_key(int key)
     case '+': case '=': scene->camera_distance = clamp_int(scene->camera_distance - 40, 250, 1600); break;
     case '-': scene->camera_distance = clamp_int(scene->camera_distance + 40, 250, 1600); break;
     case KEY_F1: run_action(ACT_HELP_KEYS); break;
+    case 'v': case 'V': run_action(ACT_TOGGLE_WIREFRAME); break;
     case ' ': toggle_play(); break;
     default:
         for (int i = 0; i < TOOL_COUNT; i++) {
@@ -1985,7 +1992,7 @@ static void draw_info(void)
 static void draw_viewport(void)
 {
     gfx_vgradient(r_view, rgb(44, 52, 72), rgb(16, 18, 24));
-    render_scene(scene, r_view);
+    render_scene(scene, r_view, wireframe_view);
     enum gizmo_mode gizmo = gizmo_mode_for_tool();
     if (gizmo != GIZMO_NONE && !playing) {
         const struct mouse_state *m = input_mouse();
@@ -1994,7 +2001,8 @@ static void draw_viewport(void)
     }
 
     gfx_fill_rect(r_view.x, r_view.y, r_view.w, HEADER_H, rgb(30, 33, 42));
-    gfx_text(r_view.x + 8, r_view.y + 6, "VIEWPORT  Perspective | Software Rasterizer", C_TEXT);
+    gfx_text(r_view.x + 8, r_view.y + 6,
+             wireframe_view ? "VIEWPORT  Perspective | Wireframe" : "VIEWPORT  Perspective | Solid", C_TEXT);
     char mode[32];
     k_format(mode, sizeof(mode), "%s TOOL", tool_names[current_tool]);
     gfx_text(r_view.x + r_view.w - gfx_text_width(mode) - 10, r_view.y + 6, mode, C_ACCENT);

@@ -37,7 +37,7 @@ static void setup(struct scene *s, int *cube, int *light)
 static void draw(struct scene *s)
 {
     gfx_clear(0x121418);
-    render_scene(s, (struct rect){0, 0, WIDTH, HEIGHT});
+    render_scene(s, (struct rect){0, 0, WIDTH, HEIGHT}, 0);
     gfx_present();
 }
 
@@ -217,7 +217,7 @@ static void test_multiple_lights_and_clipping(void)
     s.camera_pitch = -21;
     draw(&s);
     gfx_clear(0x123456);
-    render_scene(&s, (struct rect){30, 20, 200, 150});
+    render_scene(&s, (struct rect){30, 20, 200, 150}, 0);
     gfx_present();
     for (int y = 0; y < HEIGHT; y++)
         for (int x = 0; x < WIDTH; x++)
@@ -348,6 +348,100 @@ static void test_ground_depth(void)
     assert(framebuffer[y * WIDTH + x] != reference[y * WIDTH + x]);
 }
 
+static int count_color(uint32_t color)
+{
+    int total = 0;
+    for (int i = 0; i < WIDTH * HEIGHT; i++) total += framebuffer[i] == color;
+    return total;
+}
+
+static void test_wireframe(void)
+{
+    struct scene s;
+    int cube, light;
+    setup(&s, &cube, &light);
+    s.objects[light].used = 0;
+    s.objects[cube].x = s.objects[cube].y = s.objects[cube].z = 0;
+    s.objects[cube].scale = 100;
+    s.camera_yaw = s.camera_pitch = 0;
+    s.selected = -1;
+    s.objects[cube].used = 0;
+    draw(&s);
+    memcpy(reference, framebuffer, sizeof(reference));
+    s.objects[cube].used = 1;
+    draw(&s);
+    assert(framebuffer[100 * WIDTH + 160] != reference[100 * WIDTH + 160]);
+
+    uint32_t wire = blend(s.materials[0].base_color, 0xffffff, 96);
+    gfx_clear(0x121418);
+    render_scene(&s, (struct rect){0, 0, WIDTH, HEIGHT}, 1);
+    gfx_present();
+    assert(framebuffer[100 * WIDTH + 160] == reference[100 * WIDTH + 160]);
+    assert(framebuffer[86 * WIDTH + 160] == wire); /* rear upper edge, visible through the front face */
+    assert(framebuffer[72 * WIDTH + 160] == wire);
+    assert(s.objects[cube].visible && render_pick(&s, s.objects[cube].screen_x, s.objects[cube].screen_y) == cube);
+
+    s.selected = cube;
+    gfx_clear(0x121418);
+    render_scene(&s, (struct rect){0, 0, WIDTH, HEIGHT}, 1);
+    gfx_present();
+    assert(framebuffer[86 * WIDTH + 160] == rgb(255, 210, 60));
+
+    s.selected = -1;
+    s.objects[cube].kind = OBJECT_SPHERE;
+    gfx_clear(0x121418);
+    render_scene(&s, (struct rect){0, 0, WIDTH, HEIGHT}, 1);
+    gfx_present();
+    assert(count_color(wire) > 200);
+
+    static const char obj[] = "v -1 -1 0\nv 1 -1 0\nv 0 1 0\nf 1 2 3\n";
+    int mesh = mesh_load_obj("wire-test", obj, sizeof(obj) - 1);
+    assert(mesh >= 0);
+    s.objects[cube].kind = OBJECT_MESH;
+    s.objects[cube].mesh = mesh;
+    gfx_clear(0x121418);
+    render_scene(&s, (struct rect){0, 0, WIDTH, HEIGHT}, 1);
+    gfx_present();
+    assert(count_color(wire) > 50);
+    assert(framebuffer[120 * WIDTH + 160] == reference[120 * WIDTH + 160]);
+
+    gfx_clear(0);
+    render_object_preview(OBJECT_CUBE, -1, &s.materials[0], (struct rect){0, 0, 160, 160}, 20);
+    gfx_present();
+    memcpy(reference, framebuffer, sizeof(reference));
+    draw(&s);
+    gfx_clear(0);
+    render_object_preview(OBJECT_CUBE, -1, &s.materials[0], (struct rect){0, 0, 160, 160}, 20);
+    gfx_present();
+    assert(image_difference() == 0);
+
+    struct camera camera;
+    camera_init(&camera, 0, 0, 0, 100, (struct rect){30, 20, 200, 150});
+    gfx_clear(0);
+    gfx_set_clip(camera.viewport);
+    raster_begin(camera.viewport);
+    draw_wire_edge(&camera, (struct view_point){-100000, 0, 30},
+                   (struct view_point){100000, 0, 30}, wire);
+    gfx_present();
+    assert(count_color(wire) == 200);
+    for (int y = 0; y < HEIGHT; y++)
+        for (int x = 0; x < WIDTH; x++)
+            if (x < 30 || x >= 230 || y < 20 || y >= 170) assert(framebuffer[y * WIDTH + x] == 0);
+    gfx_clear(0);
+    draw_wire_edge(&camera, (struct view_point){0, 20, 10},
+                   (struct view_point){0, -20, 100}, wire);
+    gfx_present();
+    assert(count_color(wire) > 10);
+    gfx_clear(0);
+    draw_wire_edge(&camera, (struct view_point){0, 0, 1},
+                   (struct view_point){10, 10, NEAR_Z - 1}, wire);
+    draw_wire_edge(&camera, (struct view_point){100000, 0, 30},
+                   (struct view_point){200000, 0, 30}, wire);
+    gfx_present();
+    assert(count_color(wire) == 0);
+    gfx_reset_clip();
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--bench") == 0) {
@@ -358,7 +452,7 @@ int main(int argc, char **argv)
         clock_t start = clock();
         for (int i = 0; i < 30; i++) {
             gfx_clear(0);
-            render_scene(&scene, (struct rect){0, 0, 1280, 720});
+            render_scene(&scene, (struct rect){0, 0, 1280, 720}, 0);
         }
         printf("30 default-scene frames: %.1f ms/frame CPU\n",
                1000.0 * (clock() - start) / CLOCKS_PER_SEC / 30);
@@ -371,6 +465,7 @@ int main(int argc, char **argv)
     test_depth_rasterizer();
     test_intersecting_meshes();
     test_ground_depth();
+    test_wireframe();
     puts("render lighting tests passed");
     return 0;
 }

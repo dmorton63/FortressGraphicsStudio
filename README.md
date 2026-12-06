@@ -46,7 +46,11 @@ layout:
   depth buffer. Intersecting surfaces and the ground are depth-tested instead
   of relying on face sorting. Shading is Blinn-Phong driven by the
   light objects in the scene (falls back to a camera headlight when there are
-  none) and by each object's material. Picking still uses approximate projected
+  none) and by each object's material. Use **Settings → Toggle Wireframe** or
+  `V` (outside text fields) to switch between solid and wireframe-only views.
+  Wireframe shows all object edges, including hidden edges; the ground, grid,
+  light icons and gizmos remain visible. This view setting is session-only and
+  is not saved in scene files. Picking still uses approximate projected
   object bounds, rather than the depth buffer; arrows orbit, `+`/`-` zoom
 - **Properties** – rows depend on the object: position, scale, stretch
   (click to reset), rotation X/Y/Z, spin, material, roughness and metallic for

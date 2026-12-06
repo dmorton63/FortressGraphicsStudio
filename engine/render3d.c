@@ -425,6 +425,55 @@ static int clip_screen(struct raster_point *p, int n, int axis, int edge, int ab
     return count;
 }
 
+static int wire_outcode(int x, int y)
+{
+    int code = 0;
+    if (x < raster_clip.x) code |= 1;
+    if (x >= raster_clip.x + raster_clip.w) code |= 2;
+    if (y < raster_clip.y) code |= 4;
+    if (y >= raster_clip.y + raster_clip.h) code |= 8;
+    return code;
+}
+
+static void draw_wire_edge(const struct camera *c, struct view_point a, struct view_point b, uint32_t color)
+{
+    if (!raster_clip.w || !raster_clip.h || (a.z < NEAR_Z && b.z < NEAR_Z)) return;
+    if (a.z < NEAR_Z || b.z < NEAR_Z) {
+        struct view_point *outside = a.z < NEAR_Z ? &a : &b;
+        const struct view_point *inside = a.z < NEAR_Z ? &b : &a;
+        int64_t num = NEAR_Z - (int64_t)outside->z;
+        int64_t den = (int64_t)inside->z - outside->z;
+        outside->x += (int)(((int64_t)inside->x - outside->x) * num / den);
+        outside->y += (int)(((int64_t)inside->y - outside->y) * num / den);
+        outside->z = NEAR_Z;
+    }
+    int x0, y0, x1, y1;
+    if (!project(c, a, &x0, &y0) || !project(c, b, &x1, &y1)) return;
+    for (;;) {
+        int c0 = wire_outcode(x0, y0), c1 = wire_outcode(x1, y1);
+        if (!(c0 | c1)) {
+            gfx_line(x0, y0, x1, y1, color);
+            return;
+        }
+        if (c0 & c1) return;
+        int code = c0 ? c0 : c1;
+        int x, y;
+        if (code & (4 | 8)) {
+            y = code & 4 ? raster_clip.y : raster_clip.y + raster_clip.h - 1;
+            x = x0 + (int)(((int64_t)x1 - x0) * (y - (int64_t)y0) / ((int64_t)y1 - y0));
+        } else {
+            x = code & 1 ? raster_clip.x : raster_clip.x + raster_clip.w - 1;
+            y = y0 + (int)(((int64_t)y1 - y0) * (x - (int64_t)x0) / ((int64_t)x1 - x0));
+        }
+        if (c0) { x0 = x; y0 = y; } else { x1 = x; y1 = y; }
+    }
+}
+
+static void draw_wire_face(const struct camera *c, const struct view_point *v, int n, uint32_t color)
+{
+    for (int i = 0; i < n; i++) draw_wire_edge(c, v[i], v[(i + 1) % n], color);
+}
+
 static int64_t edge_value(const struct raster_point *a, const struct raster_point *b,
                           int64_t x2, int64_t y2)
 {
@@ -536,7 +585,7 @@ static int emit_face(const struct camera *c, const struct view_point *v, int n,
 }
 
 static int collect_cube(const struct camera *c, const struct xform *t, const struct material *m,
-                        int outline, int count)
+                        int outline, int count, int wireframe)
 {
     struct view_point view[8];
     for (int i = 0; i < 8; i++) {
@@ -546,13 +595,14 @@ static int collect_cube(const struct camera *c, const struct xform *t, const str
     for (int f = 0; f < 6; f++) {
         struct view_point q[4];
         for (int k = 0; k < 4; k++) q[k] = view[cube_faces[f][k]];
-        count = emit_face(c, q, 4, m, outline, count);
+        if (wireframe) draw_wire_face(c, q, 4, outline ? rgb(255, 210, 60) : blend(m->base_color, 0xffffff, 96));
+        else count = emit_face(c, q, 4, m, outline, count);
     }
     return count;
 }
 
 static int collect_sphere(const struct camera *c, const struct xform *t, const struct material *m,
-                          int count)
+                          int outline, int count, int wireframe)
 {
     struct view_point view[SPHERE_LAT + 1][SPHERE_LON];
     const int lat_step = 128 / SPHERE_LAT;
@@ -571,14 +621,15 @@ static int collect_sphere(const struct camera *c, const struct xform *t, const s
         for (int j = 0; j < SPHERE_LON; j++) {
             int jn = (j + 1) % SPHERE_LON;
             struct view_point q[4] = {view[i][j], view[i + 1][j], view[i + 1][jn], view[i][jn]};
-            count = emit_face(c, q, 4, m, 0, count);
+            if (wireframe) draw_wire_face(c, q, 4, outline ? rgb(255, 210, 60) : blend(m->base_color, 0xffffff, 96));
+            else count = emit_face(c, q, 4, m, 0, count);
         }
     }
     return count;
 }
 
 static int collect_mesh(const struct camera *c, const struct xform *t, const struct material *m,
-                        int mesh_index, int count)
+                        int mesh_index, int outline, int count, int wireframe)
 {
     const struct mesh *mesh = mesh_get(mesh_index);
     if (mesh == 0) return count;
@@ -591,19 +642,20 @@ static int collect_mesh(const struct camera *c, const struct xform *t, const str
         int n = mf->v[3] == mf->v[2] ? 3 : 4;
         struct view_point q[4];
         for (int k = 0; k < n; k++) q[k] = mesh_view[mf->v[k]];
-        count = emit_face(c, q, n, m, 0, count);
+        if (wireframe) draw_wire_face(c, q, n, outline ? rgb(255, 210, 60) : blend(m->base_color, 0xffffff, 96));
+        else count = emit_face(c, q, n, m, 0, count);
     }
     return count;
 }
 
 static int collect_object(const struct camera *c, const struct scene_object *o,
-                          const struct material *m, int outline, int count)
+                          const struct material *m, int outline, int count, int wireframe)
 {
     struct xform t;
     xform_init(&t, o);
-    if (o->kind == OBJECT_CUBE) return collect_cube(c, &t, m, outline, count);
-    if (o->kind == OBJECT_SPHERE) return collect_sphere(c, &t, m, count);
-    if (o->kind == OBJECT_MESH) return collect_mesh(c, &t, m, o->mesh, count);
+    if (o->kind == OBJECT_CUBE) return collect_cube(c, &t, m, outline, count, wireframe);
+    if (o->kind == OBJECT_SPHERE) return collect_sphere(c, &t, m, outline, count, wireframe);
+    if (o->kind == OBJECT_MESH) return collect_mesh(c, &t, m, o->mesh, outline, count, wireframe);
     return count;
 }
 
@@ -949,7 +1001,7 @@ static void draw_bounds(const struct camera *c, const struct scene_object *o)
 
 /* ---------- Scene ---------- */
 
-void render_scene(struct scene *s, struct rect viewport)
+void render_scene(struct scene *s, struct rect viewport, int wireframe)
 {
     struct camera c;
     camera_init(&c, s->camera_yaw, s->camera_pitch, s->camera_distance, viewport.h, viewport);
@@ -994,7 +1046,12 @@ void render_scene(struct scene *s, struct rect viewport)
             if (o->scale * o->stretch[a] / 100 > extent) extent = o->scale * o->stretch[a] / 100;
         }
         o->screen_r = !o->visible ? 0 : o->kind == OBJECT_LIGHT ? 12 : extent * c.focal / center.z;
-        count = collect_object(&c, o, scene_object_material(s, o), i == s->selected, count);
+        if (!wireframe || i != s->selected)
+            count = collect_object(&c, o, scene_object_material(s, o), i == s->selected, count, wireframe);
+    }
+    if (wireframe && s->selected >= 0 && s->selected < SCENE_MAX_OBJECTS && s->objects[s->selected].used) {
+        const struct scene_object *o = &s->objects[s->selected];
+        collect_object(&c, o, scene_object_material(s, o), 1, count, 1);
     }
     draw_outlines();
 
@@ -1004,8 +1061,8 @@ void render_scene(struct scene *s, struct rect viewport)
         int selected = i == s->selected;
         if (o->kind == OBJECT_EMPTY) draw_empty(&c, o, selected);
         if (o->kind == OBJECT_LIGHT) draw_light(&c, o, selected);
-        if (selected && o->kind == OBJECT_MESH) draw_bounds(&c, o);
-        if (selected && o->kind == OBJECT_SPHERE && o->visible) {
+        if (!wireframe && selected && o->kind == OBJECT_MESH) draw_bounds(&c, o);
+        if (!wireframe && selected && o->kind == OBJECT_SPHERE && o->visible) {
             draw_circle(o->screen_x, o->screen_y, o->screen_r + 2, rgb(255, 210, 60));
         }
     }
@@ -1349,7 +1406,7 @@ void render_object_preview(enum object_kind kind, int mesh, const struct materia
 
     gfx_set_clip(r);
     raster_begin(r);
-    collect_object(&c, &o, m, 0, 0);
+    collect_object(&c, &o, m, 0, 0, 0);
     gfx_reset_clip();
 
     lights[0] = saved;

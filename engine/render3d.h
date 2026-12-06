@@ -14,7 +14,8 @@ enum gizmo_mode {
 /* Gizmo handles: 0..2 = X/Y/Z axis (or ring), GIZMO_CENTER = free/uniform handle. */
 #define GIZMO_CENTER 3
 
-void render_scene(struct scene *s, struct rect viewport);
+/* Wireframe draws all mesh edges, including back-facing and occluded edges. */
+void render_scene(struct scene *s, struct rect viewport, int wireframe);
 /* Returns the object index under the point, or -1. */
 int render_pick(const struct scene *s, int x, int y);
 

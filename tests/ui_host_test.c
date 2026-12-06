@@ -72,6 +72,59 @@ static void click(int x, int y)
     mouse.left_pressed = 0;
 }
 
+static int viewport_difference(const uint32_t *pixels, const uint32_t *reference)
+{
+    int count = 0;
+    for (int y = 100; y < 500; y++)
+        for (int x = 300; x < 900; x++)
+            count += pixels[y * 1280 + x] != reference[y * 1280 + x];
+    return count;
+}
+
+static void test_view_modes(struct scene *scene, uint32_t *pixels)
+{
+    uint32_t *solid = malloc(1280 * 800 * sizeof(uint32_t));
+    uint32_t *wire = malloc(1280 * 800 * sizeof(uint32_t));
+    assert(solid && wire);
+    ui_draw(); gfx_present();
+    memcpy(solid, pixels, 1280 * 800 * sizeof(uint32_t));
+    press('v');
+    ui_draw(); gfx_present();
+    memcpy(wire, pixels, 1280 * 800 * sizeof(uint32_t));
+    assert(viewport_difference(pixels, solid) > 100);
+    press(KEY_TAB);
+    press('v'); /* Text input must not switch views. */
+    ui_draw(); gfx_present();
+    assert(viewport_difference(pixels, wire) == 0);
+    press(KEY_BACKSPACE);
+    press(KEY_ESCAPE);
+    click(1090, 110); /* Position X property */
+    ui_update();
+    press('v');
+    ui_draw(); gfx_present();
+    assert(viewport_difference(pixels, wire) == 0);
+    press(KEY_ESCAPE);
+    click(280, 10); /* Settings */
+    click(280, 90); /* Toggle Wireframe */
+    ui_draw(); gfx_present();
+    assert(viewport_difference(pixels, solid) == 0);
+    press('V');
+    press(' ');
+    press(' ');
+    ui_draw(); gfx_present();
+    assert(viewport_difference(pixels, wire) == 0);
+    click(10, 10);
+    click(10, 30); /* New Scene must preserve the view mode. */
+    scene->animate = 0;
+    ui_draw(); gfx_present();
+    memcpy(wire, pixels, 1280 * 800 * sizeof(uint32_t));
+    press('v');
+    ui_draw(); gfx_present();
+    assert(viewport_difference(pixels, wire) > 100);
+    free(wire);
+    free(solid);
+}
+
 int main(void)
 {
     struct scene scene;
@@ -81,6 +134,7 @@ int main(void)
     scene_reset(&scene);
     scene.animate = 0;
     ui_init(&scene);
+    test_view_modes(&scene, pixels);
     mouse.x = 500; mouse.y = 300; mouse.wheel = 1;
     ui_update();
     assert(scene.camera_distance == 560);
