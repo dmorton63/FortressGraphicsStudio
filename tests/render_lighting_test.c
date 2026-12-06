@@ -225,6 +225,129 @@ static void test_multiple_lights_and_clipping(void)
                 assert(framebuffer[y * WIDTH + x] == 0x123456);
 }
 
+static void test_depth_rasterizer(void)
+{
+    const uint32_t red = 0xff0000, blue = 0x0000ff;
+    struct raster_point a = {20, 20, 12000000}, b = {220, 20, 3000000},
+                        c = {20, 220, 12000000};
+    struct raster_point d = {20, 20, 7000000}, e = {220, 20, 7000000},
+                        f = {20, 220, 7000000};
+    gfx_clear(0);
+    raster_begin((struct rect){0, 0, WIDTH, HEIGHT});
+    raster_triangle(a, b, c, red);
+    raster_triangle(d, e, f, blue);
+    gfx_present();
+    assert(framebuffer[40 * WIDTH + 40] == red);
+    assert(framebuffer[40 * WIDTH + 170] == blue);
+    memcpy(reference, framebuffer, sizeof(reference));
+    gfx_clear(0);
+    raster_begin((struct rect){0, 0, WIDTH, HEIGHT});
+    raster_triangle(d, e, f, blue);
+    raster_triangle(a, b, c, red);
+    gfx_present();
+    assert(!memcmp(reference, framebuffer, sizeof(reference)));
+
+    /* Two triangles sharing a diagonal cover the rectangle without cracks. */
+    gfx_clear(0);
+    raster_begin((struct rect){0, 0, WIDTH, HEIGHT});
+    struct raster_point p = {30, 30, 8000000}, q = {80, 30, 8000000},
+                        r = {80, 80, 8000000}, s = {30, 80, 8000000};
+    raster_triangle(p, q, r, red);
+    raster_triangle(p, r, s, red);
+    gfx_present();
+    for (int y = 30; y < 80; y++)
+        for (int x = 30; x < 80; x++) assert(framebuffer[y * WIDTH + x] == red);
+
+    /* Fully hidden outlines stay hidden after later foreground geometry. */
+    outlines[0] = (struct outline_edge){{35, 40, 1000000}, {70, 40, 1000000}};
+    outline_count = 1;
+    draw_outlines();
+    gfx_present();
+    assert(framebuffer[40 * WIDTH + 50] == red);
+
+    struct camera camera;
+    camera_init(&camera, 0, 0, 0, 100, (struct rect){0, 0, WIDTH, HEIGHT});
+    struct material material = {1, "test", 0xffffff, 50, 0};
+    struct view_point crossing[] = {{-20, 20, 10}, {20, 20, 100}, {0, -20, 100}};
+    gfx_clear(0);
+    raster_begin(camera.viewport);
+    light_count = 0;
+    assert(emit_face(&camera, crossing, 3, &material, 0, 0) == 1);
+    gfx_present();
+    int pixels = 0;
+    for (int i = 0; i < WIDTH * HEIGHT; i++) pixels += framebuffer[i] != 0;
+    assert(pixels > 100);
+    for (int i = 0; i < 3; i++) crossing[i].z = NEAR_Z - 1;
+    assert(emit_face(&camera, crossing, 3, &material, 0, 0) == 0);
+
+    /* Large offscreen projected coordinates are clipped without overflow. */
+    struct view_point huge[] = {{-100000, 100000, 30}, {100000, 100000, 30},
+                                {0, -100000, 30}};
+    assert(emit_face(&camera, huge, 3, &material, 0, 0) == 1);
+    raster_begin((struct rect){WIDTH + 20, 0, 100, HEIGHT});
+    assert(!raster_clip.w);
+    assert(emit_face(&camera, huge, 3, &material, 0, 0) == 0);
+    raster_begin((struct rect){-500, 0, 100, HEIGHT});
+    assert(!raster_clip.w);
+}
+
+static void test_intersecting_meshes(void)
+{
+    static const char red_obj[] =
+        "v -1 -1 -0.8\nv 1 -1 0.8\nv 0 1 0\nf 1 2 3\n";
+    static const char blue_obj[] =
+        "v -1 -1 0.8\nv 1 -1 -0.8\nv 0 1 0\nf 1 2 3\n";
+    int red_mesh = mesh_load_obj("depth-red", red_obj, sizeof(red_obj) - 1);
+    int blue_mesh = mesh_load_obj("depth-blue", blue_obj, sizeof(blue_obj) - 1);
+    assert(red_mesh >= 0 && blue_mesh >= 0);
+    struct scene scene;
+    scene_reset(&scene);
+    memset(scene.objects, 0, sizeof(scene.objects));
+    scene.camera_yaw = 0;
+    scene.camera_pitch = 0;
+    scene.camera_distance = 600;
+    scene.show_grid = 0;
+    int a = scene_add_mesh(&scene, red_mesh, 3);
+    int b = scene_add_mesh(&scene, blue_mesh, 0);
+    assert(a >= 0 && b >= 0);
+    scene.objects[a].x = scene.objects[a].y = scene.objects[a].z = 0;
+    scene.objects[b].x = scene.objects[b].y = scene.objects[b].z = 0;
+    scene.objects[a].scale = scene.objects[b].scale = 120;
+    scene.selected = -1;
+    draw(&scene);
+    uint32_t left = framebuffer[120 * WIDTH + 145], right = framebuffer[120 * WIDTH + 175];
+    assert((left & 255) > ((left >> 16) & 255));
+    assert(((right >> 16) & 255) > (right & 255));
+    memcpy(reference, framebuffer, sizeof(reference));
+    struct scene_object temp = scene.objects[a];
+    scene.objects[a] = scene.objects[b];
+    scene.objects[b] = temp;
+    draw(&scene);
+    assert(!memcmp(reference, framebuffer, sizeof(reference)));
+}
+
+static void test_ground_depth(void)
+{
+    struct scene s;
+    int cube, light;
+    setup(&s, &cube, &light);
+    s.objects[light].used = 0;
+    s.objects[cube].y = GRID_Y - 70;
+    s.objects[cube].scale = 20;
+    s.objects[cube].used = 0;
+    draw(&s);
+    memcpy(reference, framebuffer, sizeof(reference));
+    s.objects[cube].used = 1;
+    draw(&s);
+    int x = s.objects[cube].screen_x, y = s.objects[cube].screen_y;
+    assert(x > 0 && x < WIDTH && y > 0 && y < HEIGHT);
+    assert(framebuffer[y * WIDTH + x] == reference[y * WIDTH + x]);
+    s.objects[cube].y = GRID_Y + 70;
+    draw(&s);
+    x = s.objects[cube].screen_x; y = s.objects[cube].screen_y;
+    assert(framebuffer[y * WIDTH + x] != reference[y * WIDTH + x]);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--bench") == 0) {
@@ -245,6 +368,9 @@ int main(int argc, char **argv)
     test_lighting();
     test_shadows();
     test_multiple_lights_and_clipping();
+    test_depth_rasterizer();
+    test_intersecting_meshes();
+    test_ground_depth();
     puts("render lighting tests passed");
     return 0;
 }

@@ -2,9 +2,6 @@
 #include "font8x8.h"
 #include "util.h"
 
-#define GFX_MAX_W 1920
-#define GFX_MAX_H 1200
-
 static uint32_t back_buffer[GFX_MAX_W * GFX_MAX_H];
 static uint32_t *front_buffer;
 static int screen_w;

@@ -42,10 +42,12 @@ layout:
 - **Hierarchy** – click to select objects (cubes, spheres, meshes, empties
   and lights)
 - **Viewport** – software-rendered perspective scene with a grid,
-  back-face culling and painter sorting. Shading is Blinn-Phong driven by the
+  back-face culling, near-plane clipping, triangle rasterization and a per-pixel
+  depth buffer. Intersecting surfaces and the ground are depth-tested instead
+  of relying on face sorting. Shading is Blinn-Phong driven by the
   light objects in the scene (falls back to a camera headlight when there are
-  none) and by each object's material. Picking uses each object's
-  projected size; arrows orbit, `+`/`-` zoom
+  none) and by each object's material. Picking still uses approximate projected
+  object bounds, rather than the depth buffer; arrows orbit, `+`/`-` zoom
 - **Properties** – rows depend on the object: position, scale, stretch
   (click to reset), rotation X/Y/Z, spin, material, roughness and metallic for
   surfaces; intensity and light color for lights. Roughness/metallic edit the
@@ -279,7 +281,9 @@ validates cube and spotlight proposals and verifies that the scene is unchanged 
 approval. The portable UI test covers apply/discard, stale proposals and wheel
 zoom bounds. Lighting tests cover beam direction, point-light compatibility,
 shadow movement/overlap, multiple-light fill, transformed mesh/sphere casters,
-foreground isolation and camera/light-plane clipping.
+foreground isolation and camera/light-plane clipping. The render tests also
+cover intersecting imported meshes in both draw orders, depth interpolation,
+shared triangle edges, ground occlusion and near-plane clipping.
 
 ## Fortress OS debug log (serial.log)
 
@@ -308,7 +312,7 @@ Logged events:
   through WinHTTP and approval-gated editor commands are implemented)
 - Additional asset formats and larger scene/mesh capacities
 - Linux and macOS hosts (e.g. SDL or native)
-- Add a software triangle rasterizer and depth buffer
+- Object-to-object and soft shadows (ground-plane shadows are implemented)
 - 3D panel mode (studio panels as surfaces in the scene)
 - Webcam capture and voice recognition through host APIs
 - Fortress OS: xHCI USB HID, ACPI shutdown, networking stack

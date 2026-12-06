@@ -3,6 +3,9 @@
 
 #include <stdint.h>
 
+#define GFX_MAX_W 1920
+#define GFX_MAX_H 1200
+
 struct rect {
     int x;
     int y;

@@ -1,11 +1,11 @@
 #include "render3d.h"
 #include "mesh.h"
 #include "trig.h"
+#include <string.h>
 
 #define NEAR_Z 30
 #define SPHERE_LAT 8
 #define SPHERE_LON 16
-#define MAX_FACES 8192
 #define MAX_LIGHTS 8
 #define RING_STEPS 32
 #define GIZMO_PIXELS 90
@@ -26,11 +26,13 @@ struct view_point {
     int x, y, z;
 };
 
-struct face {
-    int points[4][2];
-    int depth;
-    uint32_t color;
-    int outline;
+struct raster_point {
+    int x, y;
+    int64_t depth; /* 2^30 / view-space Z; larger is nearer. */
+};
+
+struct outline_edge {
+    struct raster_point a, b;
 };
 
 /* A light as seen from one surface point: direction (normalized to 1024) and RGB
@@ -55,8 +57,10 @@ struct xform {
     int t[3];
 };
 
-static struct face faces[MAX_FACES];
-static uint16_t order[MAX_FACES];
+static uint32_t depth_buffer[GFX_MAX_W * GFX_MAX_H];
+static struct rect raster_clip;
+static struct outline_edge outlines[36];
+static int outline_count;
 static struct view_point mesh_view[MESH_MAX_VERTICES];
 
 static struct light lights[MAX_LIGHTS];
@@ -188,8 +192,15 @@ static struct view_point to_view(const struct camera *c, int x, int y, int z)
 static int project(const struct camera *c, struct view_point v, int *sx, int *sy)
 {
     if (v.z < NEAR_Z) return 0;
-    *sx = c->cx + v.x * c->focal / v.z;
-    *sy = c->cy - v.y * c->focal / v.z;
+    int64_t x = c->cx + (int64_t)v.x * c->focal / v.z;
+    int64_t y = c->cy - (int64_t)v.y * c->focal / v.z;
+    /* Also bounds products while clipping extreme off-screen geometry. */
+    if (x < -500000000) x = -500000000;
+    if (x > 500000000) x = 500000000;
+    if (y < -500000000) y = -500000000;
+    if (y > 500000000) y = 500000000;
+    *sx = (int)x;
+    *sy = (int)y;
     return 1;
 }
 
@@ -340,19 +351,153 @@ static int gather_lights(struct view_point p, const int v[3], struct light_hit *
 
 /* ---------- Face pipeline ---------- */
 
+static void raster_begin(struct rect viewport)
+{
+    int x0 = viewport.x < 0 ? 0 : viewport.x;
+    int y0 = viewport.y < 0 ? 0 : viewport.y;
+    if (x0 > gfx_width()) x0 = gfx_width();
+    if (y0 > gfx_height()) y0 = gfx_height();
+    int64_t right = (int64_t)viewport.x + viewport.w;
+    int64_t bottom = (int64_t)viewport.y + viewport.h;
+    int x1 = right < 0 ? 0 : right > gfx_width() ? gfx_width() : (int)right;
+    int y1 = bottom < 0 ? 0 : bottom > gfx_height() ? gfx_height() : (int)bottom;
+    raster_clip = (struct rect){x0, y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0};
+    for (int y = raster_clip.y; y < raster_clip.y + raster_clip.h; y++) {
+        memset(&depth_buffer[y * gfx_width() + raster_clip.x], 0,
+               (size_t)raster_clip.w * sizeof(depth_buffer[0]));
+    }
+    outline_count = 0;
+}
+
+static void depth_pixel(int x, int y, uint32_t depth, uint32_t color)
+{
+    if (!rect_contains(raster_clip, x, y)) return;
+    uint32_t *stored = &depth_buffer[y * gfx_width() + x];
+    if (depth > *stored) {
+        *stored = depth;
+        gfx_pixel(x, y, color);
+    }
+}
+
+/* Convex polygon clipping before projection keeps triangles crossing the near plane. */
+static int clip_near(const struct view_point *v, int n, struct view_point *out)
+{
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        struct view_point a = v[i], b = v[(i + 1) % n];
+        int ai = a.z >= NEAR_Z, bi = b.z >= NEAR_Z;
+        if (ai) out[count++] = a;
+        if (ai != bi) {
+            int64_t num = NEAR_Z - (int64_t)a.z;
+            int64_t den = (int64_t)b.z - a.z;
+            out[count++] = (struct view_point){
+                a.x + (int)(((int64_t)b.x - a.x) * num / den),
+                a.y + (int)(((int64_t)b.y - a.y) * num / den), NEAR_Z
+            };
+        }
+    }
+    return count;
+}
+
+/* Clip projected coordinates before edge evaluation to bound integer arithmetic. */
+static int clip_screen(struct raster_point *p, int n, int axis, int edge, int above)
+{
+    struct raster_point out[12];
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        struct raster_point a = p[i], b = p[(i + 1) % n];
+        int av = axis ? a.y : a.x, bv = axis ? b.y : b.x;
+        int ai = above ? av >= edge : av <= edge;
+        int bi = above ? bv >= edge : bv <= edge;
+        if (ai) out[count++] = a;
+        if (ai != bi) {
+            int64_t num = (int64_t)edge - av, den = (int64_t)bv - av;
+            struct raster_point q = {
+                a.x + (int)(((int64_t)b.x - a.x) * num / den),
+                a.y + (int)(((int64_t)b.y - a.y) * num / den),
+                a.depth + (b.depth - a.depth) * num / den
+            };
+            if (axis) q.y = edge; else q.x = edge;
+            out[count++] = q;
+        }
+    }
+    for (int i = 0; i < count; i++) p[i] = out[i];
+    return count;
+}
+
+static int64_t edge_value(const struct raster_point *a, const struct raster_point *b,
+                          int64_t x2, int64_t y2)
+{
+    return ((int64_t)b->x - a->x) * (y2 - 2 * a->y) -
+           ((int64_t)b->y - a->y) * (x2 - 2 * a->x);
+}
+
+static int top_left(const struct raster_point *a, const struct raster_point *b)
+{
+    return b->y < a->y || (b->y == a->y && b->x > a->x);
+}
+
+static void raster_triangle(struct raster_point a, struct raster_point b,
+                            struct raster_point c, uint32_t color)
+{
+    int64_t area = edge_value(&a, &b, 2 * (int64_t)c.x, 2 * (int64_t)c.y);
+    if (area <= 0) return;
+    int minx = a.x < b.x ? a.x : b.x, maxx = a.x > b.x ? a.x : b.x;
+    int miny = a.y < b.y ? a.y : b.y, maxy = a.y > b.y ? a.y : b.y;
+    if (c.x < minx) minx = c.x;
+    if (c.x > maxx) maxx = c.x;
+    if (c.y < miny) miny = c.y;
+    if (c.y > maxy) maxy = c.y;
+    if (minx < raster_clip.x) minx = raster_clip.x;
+    if (miny < raster_clip.y) miny = raster_clip.y;
+    if (maxx >= raster_clip.x + raster_clip.w) maxx = raster_clip.x + raster_clip.w - 1;
+    if (maxy >= raster_clip.y + raster_clip.h) maxy = raster_clip.y + raster_clip.h - 1;
+    if (minx > maxx || miny > maxy) return;
+
+    int64_t row0 = edge_value(&b, &c, 2 * (int64_t)minx + 1, 2 * (int64_t)miny + 1);
+    int64_t row1 = edge_value(&c, &a, 2 * (int64_t)minx + 1, 2 * (int64_t)miny + 1);
+    int64_t row2 = edge_value(&a, &b, 2 * (int64_t)minx + 1, 2 * (int64_t)miny + 1);
+    int64_t dx0 = -2 * (int64_t)(c.y - b.y), dx1 = -2 * (int64_t)(a.y - c.y);
+    int64_t dx2 = -2 * (int64_t)(b.y - a.y);
+    int64_t dy0 = 2 * (int64_t)(c.x - b.x), dy1 = 2 * (int64_t)(a.x - c.x);
+    int64_t dy2 = 2 * (int64_t)(b.x - a.x);
+    int t0 = top_left(&b, &c), t1 = top_left(&c, &a), t2 = top_left(&a, &b);
+    for (int y = miny; y <= maxy; y++) {
+        int64_t e0 = row0, e1 = row1, e2 = row2;
+        int64_t z = e0 * a.depth + e1 * b.depth + e2 * c.depth;
+        int64_t dz = dx0 * a.depth + dx1 * b.depth + dx2 * c.depth;
+        for (int x = minx; x <= maxx; x++) {
+            if ((e0 > 0 || (e0 == 0 && t0)) && (e1 > 0 || (e1 == 0 && t1)) &&
+                (e2 > 0 || (e2 == 0 && t2))) {
+                depth_pixel(x, y, (uint32_t)(z / area), color);
+            }
+            e0 += dx0; e1 += dx1; e2 += dx2; z += dz;
+        }
+        row0 += dy0; row1 += dy1; row2 += dy2;
+    }
+}
+
 static int emit_face(const struct camera *c, const struct view_point *v, int n,
                      const struct material *m, int outline, int count)
 {
-    if (count >= MAX_FACES) return count;
-    int sp[4][2];
-    for (int k = 0; k < n; k++) {
-        if (!project(c, v[k], &sp[k][0], &sp[k][1])) return count;
+    if (!raster_clip.w || !raster_clip.h) return count;
+    struct view_point clipped[6];
+    int vertices = clip_near(v, n, clipped);
+    if (vertices < 3) return count;
+    struct raster_point p[12];
+    for (int k = 0; k < vertices; k++) {
+        if (!project(c, clipped[k], &p[k].x, &p[k].y)) return count;
+        p[k].depth = ((int64_t)1 << 30) / clipped[k].z;
     }
-    /* Back-face cull via signed screen-space area (clockwise = front). */
+    vertices = clip_screen(p, vertices, 0, raster_clip.x, 1);
+    if (vertices) vertices = clip_screen(p, vertices, 0, raster_clip.x + raster_clip.w, 0);
+    if (vertices) vertices = clip_screen(p, vertices, 1, raster_clip.y, 1);
+    if (vertices) vertices = clip_screen(p, vertices, 1, raster_clip.y + raster_clip.h, 0);
+    if (vertices < 3) return count;
     int64_t area = 0;
-    for (int k = 0; k < n; k++) {
-        int j = (k + 1) % n;
-        area += (int64_t)sp[k][0] * sp[j][1] - (int64_t)sp[j][0] * sp[k][1];
+    for (int k = 0; k < vertices; k++) {
+        int j = (k + 1) % vertices;
+        area += (int64_t)p[k].x * p[j].y - (int64_t)p[j].x * p[k].y;
     }
     if (area <= 0) return count;
 
@@ -379,16 +524,14 @@ static int emit_face(const struct camera *c, const struct view_point *v, int n,
     struct light_hit hits[MAX_LIGHTS];
     int hit_count = gather_lights(center, to_eye, hits);
 
-    struct face *out = &faces[count];
-    for (int k = 0; k < 4; k++) {
-        int src = k < n ? k : n - 1;
-        out->points[k][0] = sp[src][0];
-        out->points[k][1] = sp[src][1];
+    uint32_t color = shade_surface(m, normal, to_eye, hits, hit_count);
+    for (int k = 1; k + 1 < vertices; k++)
+        raster_triangle(p[0], p[k], p[k + 1], color);
+    if (outline) {
+        for (int k = 0; k < vertices && outline_count < (int)(sizeof(outlines) / sizeof(outlines[0])); k++) {
+            outlines[outline_count++] = (struct outline_edge){p[k], p[(k + 1) % vertices]};
+        }
     }
-    out->depth = center.z;
-    out->color = shade_surface(m, normal, to_eye, hits, hit_count);
-    out->outline = outline;
-    order[count] = (uint16_t)count;
     return count + 1;
 }
 
@@ -663,6 +806,8 @@ static void draw_ground(const struct camera *c)
         int64_t height = GRID_Y - oy;
         if (!dy || (height < 0) != (dy < 0) ||
             height * 1048576 * c->focal / dy < NEAR_Z) continue;
+        int64_t depth = dy * 1024 / (height * c->focal);
+        if (depth <= 0) continue;
         for (int x = x0; x < x1; x++) {
             int64_t vx = x - c->cx;
             int64_t wx = ox + height * (vx * c->yc * 1024 + dz * c->ys) / dy;
@@ -671,37 +816,28 @@ static void draw_ground(const struct camera *c)
                 wz < -GROUND_EXTENT || wz >= GROUND_EXTENT) continue;
             int col = (int)((wx + GROUND_EXTENT) * GROUND_RES / (2 * GROUND_EXTENT));
             int row = (int)((wz + GROUND_EXTENT) * GROUND_RES / (2 * GROUND_EXTENT));
-            gfx_pixel(x, y, ground_color[row * GROUND_RES + col]);
+            depth_pixel(x, y, (uint32_t)depth, ground_color[row * GROUND_RES + col]);
         }
     }
 }
 
-static void sort_faces_far_first(int count)
+static void draw_outlines(void)
 {
-    for (int gap = count / 2; gap > 0; gap /= 2) {
-        for (int i = gap; i < count; i++) {
-            uint16_t key = order[i];
-            int j = i;
-            while (j >= gap && faces[order[j - gap]].depth < faces[key].depth) {
-                order[j] = order[j - gap];
-                j -= gap;
-            }
-            order[j] = key;
-        }
-    }
-}
-
-static void draw_faces(int count)
-{
-    sort_faces_far_first(count);
-    for (int i = 0; i < count; i++) {
-        const struct face *f = &faces[order[i]];
-        gfx_fill_quad((const int (*)[2])f->points, f->color);
-        if (f->outline) {
-            for (int k = 0; k < 4; k++) {
-                const int *p = f->points[k];
-                const int *q = f->points[(k + 1) & 3];
-                gfx_line(p[0], p[1], q[0], q[1], rgb(255, 210, 60));
+    for (int i = 0; i < outline_count; i++) {
+        const struct raster_point *a = &outlines[i].a, *b = &outlines[i].b;
+        int dx = b->x - a->x, dy = b->y - a->y;
+        int steps = (dx < 0 ? -dx : dx);
+        int height = (dy < 0 ? -dy : dy);
+        if (height > steps) steps = height;
+        for (int k = 0; k <= steps; k++) {
+            int x = a->x + (steps ? (int)((int64_t)dx * k / steps) : 0);
+            int y = a->y + (steps ? (int)((int64_t)dy * k / steps) : 0);
+            if (rect_contains(raster_clip, x, y)) {
+                int64_t depth = a->depth + (steps ? (b->depth - a->depth) * k / steps : 0);
+                uint32_t stored = depth_buffer[y * gfx_width() + x];
+                /* Allow a small subpixel bias against the adjacent filled face. */
+                if (depth + depth / 100 >= stored)
+                    gfx_pixel(x, y, rgb(255, 210, 60));
             }
         }
     }
@@ -821,6 +957,7 @@ void render_scene(struct scene *s, struct rect viewport)
     have_camera = 1;
 
     gfx_set_clip(viewport);
+    raster_begin(viewport);
     light_count = 0;
     for (int i = 0; i < SCENE_MAX_OBJECTS && light_count < MAX_LIGHTS; i++) {
         const struct scene_object *o = &s->objects[i];
@@ -859,7 +996,7 @@ void render_scene(struct scene *s, struct rect viewport)
         o->screen_r = !o->visible ? 0 : o->kind == OBJECT_LIGHT ? 12 : extent * c.focal / center.z;
         count = collect_object(&c, o, scene_object_material(s, o), i == s->selected, count);
     }
-    draw_faces(count);
+    draw_outlines();
 
     for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
         const struct scene_object *o = &s->objects[i];
@@ -1211,7 +1348,8 @@ void render_object_preview(enum object_kind kind, int mesh, const struct materia
     lights[0].rgb[0] = lights[0].rgb[1] = lights[0].rgb[2] = 1300;
 
     gfx_set_clip(r);
-    draw_faces(collect_object(&c, &o, m, 0, 0));
+    raster_begin(r);
+    collect_object(&c, &o, m, 0, 0);
     gfx_reset_clip();
 
     lights[0] = saved;
