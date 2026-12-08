@@ -54,7 +54,10 @@ layout:
   object bounds, rather than the depth buffer; arrows orbit, `+`/`-` zoom
 - **Properties** – rows depend on the object: position, scale, stretch
   (click to reset), rotation X/Y/Z, spin, material, roughness and metallic for
-  surfaces; intensity and light color for lights. Roughness/metallic edit the
+  surfaces; intensity and light color for lights. Each light has independent
+  Red, Green, Blue and Alpha controls (0–255), alongside color presets.
+  Alpha scales emitted light strength: 0 disables its contribution and 255
+  uses the full intensity. Roughness/metallic edit the
   shared material, so every object using it changes. Drag a value left/right to
   scrub it, or click it to type (first key replaces the value, Enter/Tab
   applies, Esc cancels, clicking elsewhere applies)
@@ -185,10 +188,11 @@ cone 60
 shadows on
 ```
 
-Switch back with `light point`. Saved scene files now use version 2 and retain
-light mode, cone width and shadow settings. Version 1 scenes remain loadable:
-their lights become shadow-casting point lights with a 60-degree cone setting.
-Older Studio builds cannot open version 2 files.
+Switch back with `light point`. Saved scene files use version 3 and retain each
+light's color channels, alpha, mode, cone width and shadow settings. Version 1
+and 2 scenes remain loadable with alpha set to 255; version 1 lights become
+shadow-casting point lights with a 60-degree cone setting. Older Studio builds
+cannot open version 3 files.
 
 ### Ground-plane shadows
 
@@ -197,7 +201,7 @@ The viewport now has a lit ground surface at `GRID_Y`, covering the same
 ground. Cubes, spheres and loaded meshes cast shadows from their transformed
 geometry, including stretch and rotation. Each light's overlapping faces and
 casters form one shadow mask; other lights still illuminate those regions.
-Disabled, zero-intensity or below-ground lights do not cast ground shadows.
+Disabled, zero-intensity, zero-alpha or below-ground lights do not cast ground shadows.
 
 This first implementation uses a **128-by-128 world-space ground mask** to keep
 the integer-only renderer fast on both hosts. Shadow and beam edges can look

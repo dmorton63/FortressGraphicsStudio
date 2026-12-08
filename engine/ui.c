@@ -1151,16 +1151,20 @@ enum prop_id {
     P_SPOTLIGHT,
     P_CONE,
     P_SHADOWS,
+    P_LIGHT_RED,
+    P_LIGHT_GREEN,
+    P_LIGHT_BLUE,
+    P_LIGHT_ALPHA,
     P_COUNT,
 };
 
 static const char *prop_labels[P_COUNT] = {
     "Position X", "Position Y", "Position Z", "Scale",     "Stretch",   "Rotation X", "Rotation Y",
     "Rotation Z", "Spin",       "Material",   "Roughness", "Metallic",  "Intensity",  "Light color",
-    "Light type", "Cone angle", "Shadows",
+    "Light type", "Cone angle", "Shadows", "Red", "Green", "Blue", "Alpha",
 };
 
-#define PROP_MAX_ROWS 12
+#define PROP_MAX_ROWS 14
 #define PROP_ROW_H 20
 
 /* Rows shown depend on the object kind: lights have no transform scale or material. */
@@ -1178,6 +1182,10 @@ static int prop_rows(const struct scene_object *o, enum prop_id *rows)
         rows[n++] = P_ROT_Y;
         rows[n++] = P_CONE;
         rows[n++] = P_SHADOWS;
+        rows[n++] = P_LIGHT_RED;
+        rows[n++] = P_LIGHT_GREEN;
+        rows[n++] = P_LIGHT_BLUE;
+        rows[n++] = P_LIGHT_ALPHA;
         return n;
     }
     rows[n++] = P_SCALE;
@@ -1196,7 +1204,9 @@ static int prop_rows(const struct scene_object *o, enum prop_id *rows)
 
 static int prop_row_y(int row)
 {
-    return r_props.y + HEADER_H + 30 + row * PROP_ROW_H;
+    const struct scene_object *o = scene_selected(scene);
+    int row_height = o && o->kind == OBJECT_LIGHT ? 17 : PROP_ROW_H;
+    return r_props.y + HEADER_H + 30 + row * row_height;
 }
 
 static struct rect prop_minus(int row)
@@ -1247,6 +1257,10 @@ static int get_prop_value(const struct scene_object *o, enum prop_id id)
     case P_METALLIC: return mat->metallic;
     case P_INTENSITY: return o->intensity;
     case P_CONE: return o->cone;
+    case P_LIGHT_RED: return (o->light_color >> 16) & 255;
+    case P_LIGHT_GREEN: return (o->light_color >> 8) & 255;
+    case P_LIGHT_BLUE: return o->light_color & 255;
+    case P_LIGHT_ALPHA: return o->light_alpha;
     default: return 0;
     }
 }
@@ -1272,6 +1286,12 @@ static void set_prop_value(struct scene_object *o, enum prop_id id, int v)
     case P_METALLIC: mat->metallic = clamp_int(v, 0, 100); break;
     case P_INTENSITY: o->intensity = clamp_int(v, 0, 300); break;
     case P_CONE: o->cone = clamp_int(v, 10, 160); break;
+    case P_LIGHT_RED: case P_LIGHT_GREEN: case P_LIGHT_BLUE: {
+        int shift = id == P_LIGHT_RED ? 16 : id == P_LIGHT_GREEN ? 8 : 0;
+        o->light_color = (o->light_color & ~(255u << shift)) | ((uint32_t)clamp_int(v, 0, 255) << shift);
+        break;
+    }
+    case P_LIGHT_ALPHA: o->light_alpha = clamp_int(v, 0, 255); break;
     default: break;
     }
 }
@@ -2089,6 +2109,9 @@ static void draw_properties(void)
         case P_SPOTLIGHT: k_strcpy(value, o->spotlight ? "Spot" : "Point", sizeof(value)); break;
         case P_CONE: k_format(value, sizeof(value), "%d deg", o->cone); break;
         case P_SHADOWS: k_strcpy(value, o->cast_shadows ? "On" : "Off", sizeof(value)); break;
+        case P_LIGHT_RED: case P_LIGHT_GREEN: case P_LIGHT_BLUE: case P_LIGHT_ALPHA:
+            k_format(value, sizeof(value), "%d", get_prop_value(o, id));
+            break;
         case P_LIGHT_COLOR:
             gfx_fill_rect(vx + 4, minus.y + 3, 50, 11, o->light_color);
             gfx_rect(vx + 4, minus.y + 3, 50, 11, C_BORDER);

@@ -43,6 +43,7 @@ struct scene_object {
     /* Lights only. */
     uint32_t light_color;
     int intensity;
+    int light_alpha; /* 0..255, scales emitted light independently of intensity */
     int spotlight;
     int cone; /* Full spotlight cone angle in degrees, 10..160. */
     int cast_shadows;

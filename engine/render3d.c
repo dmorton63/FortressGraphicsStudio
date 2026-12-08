@@ -809,7 +809,7 @@ static void prepare_ground(const struct camera *c, const struct scene *s)
     for (int i = 0; i < GROUND_RES * GROUND_RES; i++) ground_mask[i] = 0;
     for (int i = 0; i < light_count; i++) {
         const struct scene_object *l = lights[i].object;
-        if (!l->cast_shadows || l->intensity <= 0 || l->y <= GRID_Y ||
+        if (!l->cast_shadows || l->intensity <= 0 || l->light_alpha <= 0 || l->y <= GRID_Y ||
             !(l->light_color & 0xffffff)) continue;
         for (int j = 0; j < SCENE_MAX_OBJECTS; j++) {
             if (s->objects[j].used) shadow_object(&s->objects[j], l, 1 << i);
@@ -1026,9 +1026,9 @@ void render_scene(struct scene *s, struct rect viewport, int wireframe)
         L->direction[2] = vd.z - c.distance;
         int cone = o->cone < 10 ? 10 : o->cone > 160 ? 160 : o->cone;
         L->cone_cos = icos(cone * 256 / 720);
-        L->rgb[0] = (int)((o->light_color >> 16) & 255) * 4 * o->intensity / 100;
-        L->rgb[1] = (int)((o->light_color >> 8) & 255) * 4 * o->intensity / 100;
-        L->rgb[2] = (int)(o->light_color & 255) * 4 * o->intensity / 100;
+        L->rgb[0] = (int)((o->light_color >> 16) & 255) * 4 * o->intensity * o->light_alpha / 25500;
+        L->rgb[1] = (int)((o->light_color >> 8) & 255) * 4 * o->intensity * o->light_alpha / 25500;
+        L->rgb[2] = (int)(o->light_color & 255) * 4 * o->intensity * o->light_alpha / 25500;
     }
     prepare_ground(&c, s);
     draw_ground(&c);

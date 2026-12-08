@@ -119,6 +119,7 @@ int scene_add_light(struct scene *s, uint32_t color, int intensity)
     if (o == 0) return -1;
     o->light_color = color;
     o->intensity = intensity;
+    o->light_alpha = 255;
     o->cone = 60;
     o->cast_shadows = 1;
     return (int)(o - s->objects);

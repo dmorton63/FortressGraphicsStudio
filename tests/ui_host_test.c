@@ -202,12 +202,37 @@ int main(void)
            light->pitch == 32 && !light->cast_shadows);
     type("cone 9");
     assert(light->cone == 45);
-    click(1090, 284); /* Shadow value field toggles without entering numeric editing. */
+    click(1090, 258); /* Shadow value field toggles without entering numeric editing. */
     assert(light->cast_shadows);
-    click(1090, 264); /* Cone value field supports typing. */
+    click(1090, 241); /* Cone value field supports typing. */
     ui_update();
     type("80");
     assert(light->cone == 80);
+    uint32_t previous = light->light_color;
+    click(1090, 275);
+    ui_update();
+    type("12");
+    assert(light->light_color == ((previous & 0x00ffff) | 0x0c0000));
+    click(1090, 292);
+    ui_update();
+    type("345");
+    assert(((light->light_color >> 8) & 255) == 255);
+    click(1240, 309);
+    assert((light->light_color & 255) == ((previous & 255) == 255 ? 255 : (previous & 255) + 1));
+    click(1090, 326);
+    ui_update();
+    type("0");
+    assert(light->light_alpha == 0);
+    assert(scene.objects[4].light_alpha == 255);
+    mouse.x = 1090; mouse.y = 326; mouse.left = 1; mouse.left_pressed = 1;
+    ui_update();
+    mouse.left_pressed = 0; mouse.x += 20;
+    ui_update();
+    mouse.left = 0;
+    ui_update();
+    assert(light->light_alpha == 20);
+    click(1090, 190); /* Presets must not overwrite alpha. */
+    assert(light->light_alpha == 20);
     ui_draw();
     gfx_present();
     free(pixels);

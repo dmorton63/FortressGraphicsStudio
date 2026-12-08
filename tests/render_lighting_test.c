@@ -107,6 +107,34 @@ static void test_lighting(void)
     assert(image_difference() == 0);
 }
 
+static void test_light_alpha(void)
+{
+    struct scene s;
+    int cube, light;
+    setup(&s, &cube, &light);
+    assert(s.objects[light].light_alpha == 255);
+    draw(&s);
+    assert(lights[0].rgb[0] == 2040);
+    assert(mask_count() > 0);
+    memcpy(reference, framebuffer, sizeof(reference));
+    s.objects[light].light_alpha = 128;
+    draw(&s);
+    assert(lights[0].rgb[0] == 1024);
+    assert(image_difference() > 100);
+    s.objects[light].light_color = 0x204080;
+    draw(&s);
+    assert(lights[0].rgb[0] == 128 && lights[0].rgb[1] == 257 && lights[0].rgb[2] == 514);
+    s.objects[light].light_color = 0xffffff;
+    s.objects[light].light_alpha = 0;
+    draw(&s);
+    assert(mask_count() == 0);
+    memcpy(reference, framebuffer, sizeof(reference));
+    s.objects[light].light_alpha = 255;
+    s.objects[light].intensity = 0;
+    draw(&s);
+    assert(image_difference() == 0);
+}
+
 static void test_shadows(void)
 {
     struct scene s;
@@ -460,6 +488,7 @@ int main(int argc, char **argv)
     }
     gfx_init(framebuffer, WIDTH, HEIGHT, WIDTH * 4);
     test_lighting();
+    test_light_alpha();
     test_shadows();
     test_multiple_lights_and_clipping();
     test_depth_rasterizer();
