@@ -1046,12 +1046,17 @@ void render_scene(struct scene *s, struct rect viewport, int wireframe)
             if (o->scale * o->stretch[a] / 100 > extent) extent = o->scale * o->stretch[a] / 100;
         }
         o->screen_r = !o->visible ? 0 : o->kind == OBJECT_LIGHT ? 12 : extent * c.focal / center.z;
-        if (!wireframe || i != s->selected)
-            count = collect_object(&c, o, scene_object_material(s, o), i == s->selected, count, wireframe);
+        if (!wireframe || i != s->selected) {
+            struct material material;
+            scene_material_resolve(s, o->material, &material);
+            count = collect_object(&c, o, &material, i == s->selected, count, wireframe);
+        }
     }
     if (wireframe && s->selected >= 0 && s->selected < SCENE_MAX_OBJECTS && s->objects[s->selected].used) {
         const struct scene_object *o = &s->objects[s->selected];
-        collect_object(&c, o, scene_object_material(s, o), 1, count, 1);
+        struct material material;
+        scene_material_resolve(s, o->material, &material);
+        collect_object(&c, o, &material, 1, count, 1);
     }
     draw_outlines();
 

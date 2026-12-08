@@ -73,7 +73,30 @@ layout:
   loaded mesh; click to add one
 - **Materials** tab – material balls (Blue … Pink, Gold, Chrome, Copper,
   Plastic, Rubber); click to set the paint material and apply it to the
-  selection. Shaders, Audio and Scripts are placeholders
+  selection. Create and edit base materials and Material Presets as described
+  below. Shaders, Audio and Scripts are placeholders
+
+### Material editor
+
+Open **MATERIALS** and select a material. **New** creates a base material by
+copying its current appearance; **Preset** creates a preset inheriting from the
+selected base; **Duplicate** copies the selected material or preset. Creation
+opens the material editor in Properties. **Edit/Done** opens or closes it.
+Click a name or value, type, then press Enter; numeric values also have +/-
+buttons. Names are unique, up to 15 ASCII letters, digits, underscores or
+hyphens. **Prev/Next** or the mouse wheel browse the material tiles.
+
+Presets inherit color, roughness and metallic from their base. The **I/O**
+buttons switch each property between inherited and overridden; editing a value
+automatically overrides that property. Color is one override covering all three
+RGB channels. Changing a base updates properties still inherited by its presets;
+changing a preset affects every object using it. Presets can only have base
+materials as parents. Select a tile to apply it as before. Stop Play before
+creating materials or using the material editor.
+
+Materials and presets belong to the scene and save in `.fscene` files, with up
+to 64 per scene. A cross-scene material library, textures, material transparency
+and shader graphs are not yet implemented.
 
 ### Scene model
 
@@ -188,11 +211,11 @@ cone 60
 shadows on
 ```
 
-Switch back with `light point`. Saved scene files use version 3 and retain each
-light's color channels, alpha, mode, cone width and shadow settings. Version 1
-and 2 scenes remain loadable with alpha set to 255; version 1 lights become
-shadow-casting point lights with a 60-degree cone setting. Older Studio builds
-cannot open version 3 files.
+Switch back with `light point`. Saved scene files use version 4 and retain each
+light's color channels, alpha, mode, cone width and shadow settings, plus material
+preset inheritance. Versions 1–3 remain loadable; version 1 and 2 lights use
+alpha 255, and version 1 lights become shadow-casting point lights with a
+60-degree cone setting. Older Studio builds cannot open version 4 files.
 
 ### Ground-plane shadows
 

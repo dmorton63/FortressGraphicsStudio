@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define SCENE_MAX_OBJECTS 32
-#define SCENE_MAX_MATERIALS 16
+#define SCENE_MAX_MATERIALS 64
 #define SCENE_NAME_LEN 24
 #define MATERIAL_NAME_LEN 16
 
@@ -23,6 +23,11 @@ struct material {
     int roughness; /* 0 (mirror) .. 100 (chalk) */
     int metallic;  /* 0 (dielectric) .. 100 (metal) */
 };
+
+#define MATERIAL_OVERRIDE_COLOR 1
+#define MATERIAL_OVERRIDE_ROUGHNESS 2
+#define MATERIAL_OVERRIDE_METALLIC 4
+#define MATERIAL_OVERRIDE_ALL 7
 
 struct scene_object {
     int used;
@@ -57,6 +62,9 @@ struct scene_object {
 struct scene {
     struct scene_object objects[SCENE_MAX_OBJECTS];
     struct material materials[SCENE_MAX_MATERIALS];
+    /* Zero means a base material; otherwise parent index plus one. */
+    int material_parent[SCENE_MAX_MATERIALS];
+    unsigned int material_overrides[SCENE_MAX_MATERIALS];
     int selected;
     int camera_yaw;
     int camera_pitch;
@@ -79,7 +87,12 @@ int scene_count_kind(const struct scene *s, enum object_kind kind);
 int scene_find(const struct scene *s, const char *name);
 int scene_find_material(const struct scene *s, const char *name);
 int scene_material_count(const struct scene *s);
+int scene_material_create(struct scene *s, int source, int preset);
+int scene_material_duplicate(struct scene *s, int source);
+/* Resolve preset overrides into a caller-owned material for rendering or display. */
+void scene_material_resolve(const struct scene *s, int index, struct material *out);
 struct scene_object *scene_selected(struct scene *s);
+/* Returns the stored material identity, not its resolved preset values. */
 const struct material *scene_object_material(const struct scene *s, const struct scene_object *o);
 /* Swatch color for UI: material base color, light color, or gray for empties. */
 uint32_t scene_object_color(const struct scene *s, const struct scene_object *o);

@@ -3,6 +3,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#define LEGACY_MATERIALS 16
+
 struct stream {
     unsigned char *out;
     const unsigned char *in;
@@ -110,6 +112,13 @@ static int valid_scene(const struct scene *s, int meshes_count)
     }
     if (!material_count || !between(s->selected, -1, SCENE_MAX_OBJECTS - 1) ||
         (s->selected >= 0 && !s->objects[s->selected].used)) return 0;
+    for (int i = 0; i < material_count; i++) {
+        int parent = s->material_parent[i];
+        if (!between(parent, 0, material_count) || parent == i + 1 ||
+            (parent && s->material_parent[parent - 1]) ||
+            (s->material_overrides[i] & ~MATERIAL_OVERRIDE_ALL) ||
+            (!parent && s->material_overrides[i])) return 0;
+    }
     for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
         const struct scene_object *o = &s->objects[i];
         if (!between(o->used, 0, 1)) return 0;
@@ -135,7 +144,7 @@ static void write_payload(struct stream *w, const struct scene *s, const struct 
     put32(w, (uint32_t)s->selected); put32(w, (uint32_t)s->camera_yaw);
     put32(w, (uint32_t)s->camera_pitch); put32(w, (uint32_t)s->camera_distance);
     put32(w, (uint32_t)s->animate); put32(w, (uint32_t)s->show_grid);
-    for (int i = 0; i < SCENE_MAX_MATERIALS; i++) {
+    for (int i = 0; i < LEGACY_MATERIALS; i++) {
         const struct material *m = &s->materials[i];
         put32(w, (uint32_t)m->used);
         if (!m->used) continue;
@@ -179,6 +188,18 @@ static void write_payload(struct stream *w, const struct scene *s, const struct 
         const struct scene_object *o = &s->objects[i];
         if (o->used && o->kind == OBJECT_LIGHT) put32(w, (uint32_t)o->light_alpha);
     }
+    int materials = scene_material_count(s);
+    int extra = materials > LEGACY_MATERIALS ? materials - LEGACY_MATERIALS : 0;
+    put32(w, (uint32_t)extra);
+    for (int i = LEGACY_MATERIALS; i < materials; i++) {
+        const struct material *m = &s->materials[i];
+        put_name(w, m->name, sizeof(m->name));
+        put32(w, m->base_color); put32(w, (uint32_t)m->roughness); put32(w, (uint32_t)m->metallic);
+    }
+    for (int i = 0; i < materials; i++) {
+        put32(w, (uint32_t)s->material_parent[i]);
+        put32(w, s->material_overrides[i]);
+    }
 }
 
 static int snapshot_meshes(struct mesh *items)
@@ -211,7 +232,7 @@ int scene_file_encode(const struct scene *scene, void *buffer, size_t capacity, 
     if (count < 0) return 0;
     w = (struct stream){buffer, 0, capacity, 0, 1};
     put8(&w, 'F'); put8(&w, 'S'); put8(&w, 'C'); put8(&w, 'N');
-    put32(&w, 3); put32(&w, (uint32_t)size); put32(&w, 0);
+    put32(&w, 4); put32(&w, (uint32_t)size); put32(&w, 0);
     write_payload(&w, scene, items, count);
     if (!w.ok || w.pos != size) return 0;
     w.pos = 12;
@@ -231,13 +252,13 @@ int scene_file_decode(struct scene *scene, const void *buffer, size_t size)
     if (!scene || !buffer || size < 16 || size > SCENE_FILE_MAX_SIZE) return 0;
     if (get8(&r) != 'F' || get8(&r) != 'S' || get8(&r) != 'C' || get8(&r) != 'N') return 0;
     uint32_t version = get32(&r);
-    if ((version != 1 && version != 2 && version != 3) || get32(&r) != size) return 0;
+    if ((version < 1 || version > 4) || get32(&r) != size) return 0;
     if (get32(&r) != crc32((const unsigned char *)buffer + 16, size - 16)) return 0;
     memset(&result, 0, sizeof(result));
     result.selected = getint(&r); result.camera_yaw = getint(&r);
     result.camera_pitch = getint(&r); result.camera_distance = getint(&r);
     result.animate = getint(&r); result.show_grid = getint(&r);
-    for (int i = 0; i < SCENE_MAX_MATERIALS; i++) {
+    for (int i = 0; i < LEGACY_MATERIALS; i++) {
         struct material *m = &result.materials[i];
         m->used = getint(&r);
         if (m->used != 0 && m->used != 1) return 0;
@@ -288,6 +309,22 @@ int scene_file_decode(struct scene *scene, const void *buffer, size_t size)
     for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
         struct scene_object *o = &result.objects[i];
         if (o->used && o->kind == OBJECT_LIGHT) o->light_alpha = version >= 3 ? getint(&r) : 255;
+    }
+    if (version >= 4) {
+        int extra = getint(&r);
+        if (!r.ok || !between(extra, 0, SCENE_MAX_MATERIALS - LEGACY_MATERIALS) ||
+            (extra && scene_material_count(&result) != LEGACY_MATERIALS)) return 0;
+        for (int i = LEGACY_MATERIALS; i < LEGACY_MATERIALS + extra; i++) {
+            struct material *m = &result.materials[i];
+            m->used = 1;
+            get_name(&r, m->name, sizeof(m->name));
+            m->base_color = get32(&r); m->roughness = getint(&r); m->metallic = getint(&r);
+        }
+        int materials = scene_material_count(&result);
+        for (int i = 0; i < materials; i++) {
+            result.material_parent[i] = getint(&r);
+            result.material_overrides[i] = get32(&r);
+        }
     }
     if (!r.ok || r.pos != size || !valid_scene(&result, count) ||
         !mesh_validate_pool(items, count)) return 0;

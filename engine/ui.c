@@ -116,6 +116,8 @@ enum focus {
     FOCUS_NONE,
     FOCUS_AI,
     FOCUS_PROP,
+    FOCUS_MATERIAL_NAME,
+    FOCUS_MATERIAL_VALUE,
 };
 
 static struct scene *scene;
@@ -167,6 +169,12 @@ static int drag_vx;
 static int drag_vy;
 static int drag_len;
 static int paint_material = 3;
+static int material_editing;
+static int material_offset;
+static int material_field;
+static char material_input[MATERIAL_NAME_LEN];
+static int material_input_len;
+static int material_input_fresh;
 
 static int playing;
 static struct scene play_snapshot;
@@ -433,6 +441,9 @@ static void run_action(enum action a)
         break;
     case ACT_NEW_SCENE:
         scene_reset(scene);
+        material_editing = 0;
+        material_offset = 0;
+        paint_material = 3;
         playing = 0;
         dragging = DRAG_NONE;
         ai_proposal[0] = '\0';
@@ -459,6 +470,8 @@ static void run_action(enum action a)
             dragging = DRAG_NONE;
             focus = FOCUS_NONE;
             paint_material = 0;
+            material_editing = 0;
+            material_offset = 0;
             ai_proposal[0] = '\0';
             scene_generation++;
         }
@@ -713,7 +726,7 @@ static void ai_move(struct scene_object *o, struct tokens *t, int pos)
 
 static void list_materials(const char *intro)
 {
-    char line[400];
+    char line[SCENE_MAX_MATERIALS * MATERIAL_NAME_LEN + 100];
     int n = k_format(line, sizeof(line), "%s", intro);
     for (int i = 0; i < scene_material_count(scene); i++) {
         n += k_format(line + n, sizeof(line) - (size_t)n, " %s", scene->materials[i].name);
@@ -1004,6 +1017,9 @@ static void ai_execute(const char *raw)
             struct material *mat = &scene->materials[o->material];
             if (rough) mat->roughness = value;
             else mat->metallic = value;
+            if (scene->material_parent[o->material])
+                scene->material_overrides[o->material] |= rough ? MATERIAL_OVERRIDE_ROUGHNESS :
+                                                                  MATERIAL_OVERRIDE_METALLIC;
             k_format(msg, sizeof(msg), "%s %s set to %d (shared by objects using it).", mat->name,
                      rough ? "roughness" : "metallic", value);
             ai_reply(msg);
@@ -1243,7 +1259,9 @@ static int units_from_deg(int deg)
 
 static int get_prop_value(const struct scene_object *o, enum prop_id id)
 {
-    const struct material *mat = &scene->materials[o->material];
+    struct material effective;
+    scene_material_resolve(scene, o->material, &effective);
+    const struct material *mat = &effective;
     switch (id) {
     case P_POS_X: return o->x;
     case P_POS_Y: return o->y;
@@ -1282,8 +1300,14 @@ static void set_prop_value(struct scene_object *o, enum prop_id id, int v)
     case P_ROT_Y: o->angle = units_from_deg(v); break;
     case P_ROT_Z: o->roll = units_from_deg(v); break;
     case P_SPIN: o->spin = clamp_int(v, -16, 16); break;
-    case P_ROUGHNESS: mat->roughness = clamp_int(v, 0, 100); break;
-    case P_METALLIC: mat->metallic = clamp_int(v, 0, 100); break;
+    case P_ROUGHNESS:
+        mat->roughness = clamp_int(v, 0, 100);
+        if (scene->material_parent[o->material]) scene->material_overrides[o->material] |= MATERIAL_OVERRIDE_ROUGHNESS;
+        break;
+    case P_METALLIC:
+        mat->metallic = clamp_int(v, 0, 100);
+        if (scene->material_parent[o->material]) scene->material_overrides[o->material] |= MATERIAL_OVERRIDE_METALLIC;
+        break;
     case P_INTENSITY: o->intensity = clamp_int(v, 0, 300); break;
     case P_CONE: o->cone = clamp_int(v, 10, 160); break;
     case P_LIGHT_RED: case P_LIGHT_GREEN: case P_LIGHT_BLUE: {
@@ -1458,6 +1482,139 @@ static void handle_props_click(int x, int y)
     }
 }
 
+enum material_field_id { M_RED, M_GREEN, M_BLUE, M_ROUGHNESS, M_METALLIC };
+
+static unsigned int material_field_mask(int field)
+{
+    return field <= M_BLUE ? MATERIAL_OVERRIDE_COLOR :
+           field == M_ROUGHNESS ? MATERIAL_OVERRIDE_ROUGHNESS : MATERIAL_OVERRIDE_METALLIC;
+}
+
+static int material_field_value(int field)
+{
+    struct material effective;
+    scene_material_resolve(scene, paint_material, &effective);
+    if (field == M_RED) return (effective.base_color >> 16) & 255;
+    if (field == M_GREEN) return (effective.base_color >> 8) & 255;
+    if (field == M_BLUE) return effective.base_color & 255;
+    return field == M_ROUGHNESS ? effective.roughness : effective.metallic;
+}
+
+static void material_set_value(int field, int value)
+{
+    struct material *m = &scene->materials[paint_material];
+    if (field <= M_BLUE) {
+        struct material effective;
+        scene_material_resolve(scene, paint_material, &effective);
+        int shift = field == M_RED ? 16 : field == M_GREEN ? 8 : 0;
+        m->base_color = (effective.base_color & ~(255u << shift)) |
+                        ((uint32_t)clamp_int(value, 0, 255) << shift);
+    } else if (field == M_ROUGHNESS) {
+        m->roughness = clamp_int(value, 0, 100);
+    } else {
+        m->metallic = clamp_int(value, 0, 100);
+    }
+    if (scene->material_parent[paint_material])
+        scene->material_overrides[paint_material] |= material_field_mask(field);
+}
+
+static void material_toggle_override(unsigned int mask)
+{
+    if (!scene->material_parent[paint_material]) return;
+    unsigned int *overrides = &scene->material_overrides[paint_material];
+    if (*overrides & mask) {
+        *overrides &= ~mask;
+    } else {
+        struct material effective;
+        struct material *m = &scene->materials[paint_material];
+        scene_material_resolve(scene, paint_material, &effective);
+        if (mask == MATERIAL_OVERRIDE_COLOR) m->base_color = effective.base_color;
+        if (mask == MATERIAL_OVERRIDE_ROUGHNESS) m->roughness = effective.roughness;
+        if (mask == MATERIAL_OVERRIDE_METALLIC) m->metallic = effective.metallic;
+        *overrides |= mask;
+    }
+}
+
+static void commit_material_edit(int apply)
+{
+    enum focus old_focus = focus;
+    if (old_focus != FOCUS_MATERIAL_NAME && old_focus != FOCUS_MATERIAL_VALUE) return;
+    focus = FOCUS_NONE;
+    if (!apply) return;
+    material_input[material_input_len] = '\0';
+    if (old_focus == FOCUS_MATERIAL_NAME) {
+        int existing = scene_find_material(scene, material_input);
+        if (!material_input_len || (existing >= 0 && existing != paint_material)) {
+            set_status("Name is empty or already in use");
+            return;
+        }
+        k_strcpy(scene->materials[paint_material].name, material_input, MATERIAL_NAME_LEN);
+    } else {
+        int value;
+        if (!token_number(material_input, &value)) {
+            set_status("Not a number");
+            return;
+        }
+        material_set_value(material_field, value);
+    }
+}
+
+static void handle_material_key(int key)
+{
+    if (key == KEY_ESCAPE) { commit_material_edit(0); return; }
+    if (key == KEY_ENTER || key == '\t') { commit_material_edit(1); return; }
+    if (key == KEY_BACKSPACE) {
+        material_input_fresh = 0;
+        if (material_input_len) material_input[--material_input_len] = '\0';
+        return;
+    }
+    int valid = (key >= '0' && key <= '9') ||
+                (focus == FOCUS_MATERIAL_NAME && ((key >= 'a' && key <= 'z') ||
+                 (key >= 'A' && key <= 'Z') || key == '_' || key == '-'));
+    if (!valid) return;
+    if (material_input_fresh) material_input_len = 0;
+    material_input_fresh = 0;
+    if (material_input_len >= MATERIAL_NAME_LEN - 1) return;
+    material_input[material_input_len++] = (char)key;
+    material_input[material_input_len] = '\0';
+}
+
+static struct rect material_override_rect(int row)
+{
+    return (struct rect){r_props.x + 92, prop_row_y(row), 22, 17};
+}
+
+static void handle_material_props_click(int x, int y)
+{
+    if (rect_contains(prop_value_rect(0), x, y)) {
+        k_strcpy(material_input, scene->materials[paint_material].name, sizeof(material_input));
+        material_input_len = (int)k_strlen(material_input);
+        material_input_fresh = 1;
+        focus = FOCUS_MATERIAL_NAME;
+        return;
+    }
+    if (rect_contains(material_override_rect(2), x, y)) {
+        material_toggle_override(MATERIAL_OVERRIDE_COLOR);
+        return;
+    }
+    for (int field = M_RED; field <= M_METALLIC; field++) {
+        int row = field + 3;
+        if (field >= M_ROUGHNESS && rect_contains(material_override_rect(row), x, y)) {
+            material_toggle_override(material_field_mask(field));
+            return;
+        }
+        if (rect_contains(prop_value_rect(row), x, y)) {
+            material_field = field;
+            material_input_len = k_format(material_input, sizeof(material_input), "%d", material_field_value(field));
+            material_input_fresh = 1;
+            focus = FOCUS_MATERIAL_VALUE;
+            return;
+        }
+        if (rect_contains(prop_minus(row), x, y)) material_set_value(field, material_field_value(field) - 1);
+        if (rect_contains(prop_plus(row), x, y)) material_set_value(field, material_field_value(field) + 1);
+    }
+}
+
 static struct rect tab_rect(int i)
 {
     return (struct rect){r_tabs.x + 4 + i * 110, r_tabs.y + 3, 106, 20};
@@ -1479,7 +1636,25 @@ static int asset_tile_count(void)
 
 static struct rect mat_tile_rect(int i)
 {
-    return (struct rect){r_tabs.x + 12 + i * 82, r_tabs.y + 34, 76, 100};
+    return (struct rect){r_tabs.x + 12 + (i - material_offset) * 82, r_tabs.y + 34, 76, 100};
+}
+
+static int material_page_size(void)
+{
+    int count = (r_tabs.w - 24) / 82;
+    return count < 1 ? 1 : count;
+}
+
+static struct rect material_button(int i)
+{
+    return (struct rect){r_tabs.x + 12 + i * 90, r_tabs.y + 138, 84, 19};
+}
+
+static void material_page(int direction)
+{
+    int max = scene_material_count(scene) - material_page_size();
+    if (max < 0) max = 0;
+    material_offset = clamp_int(material_offset + direction * material_page_size(), 0, max);
 }
 
 static void apply_paint_material(void)
@@ -1512,10 +1687,45 @@ static void handle_tabs_click(int x, int y)
             else add_mesh_object(i - ASSET_FIXED_TILES);
         }
     } else if (active_tab == 1) {
-        for (int i = 0; i < scene_material_count(scene); i++) {
+        if (rect_contains(material_button(0), x, y) || rect_contains(material_button(1), x, y) ||
+            rect_contains(material_button(5), x, y)) {
+            if (playing) {
+                set_status("Stop Play before creating materials");
+                return;
+            }
+            int preset = rect_contains(material_button(1), x, y);
+            int duplicate = rect_contains(material_button(5), x, y);
+            int created = duplicate ? scene_material_duplicate(scene, paint_material) :
+                                      scene_material_create(scene, paint_material, preset);
+            if (created < 0) {
+                set_status(preset && scene->material_parent[paint_material] ?
+                           "Select a base material for a preset" : "Material limit reached");
+                return;
+            }
+            paint_material = created;
+            material_editing = 1;
+            material_offset = clamp_int(created - material_page_size() + 1, 0, created);
+            set_status(duplicate ? "Material duplicated - edit properties" :
+                       preset ? "Preset created - edit properties" : "Material created - edit properties");
+            return;
+        }
+        if (rect_contains(material_button(2), x, y)) {
+            if (playing) set_status("Stop Play before editing materials");
+            else {
+                material_editing = !material_editing;
+                set_status(material_editing ? "Editing material" : "Object properties");
+            }
+            return;
+        }
+        if (rect_contains(material_button(3), x, y)) { material_page(-1); return; }
+        if (rect_contains(material_button(4), x, y)) { material_page(1); return; }
+        int end = material_offset + material_page_size();
+        if (end > scene_material_count(scene)) end = scene_material_count(scene);
+        for (int i = material_offset; i < end; i++) {
             if (!rect_contains(mat_tile_rect(i), x, y)) continue;
             paint_material = i;
             apply_paint_material();
+            break;
         }
     }
 }
@@ -1549,6 +1759,7 @@ static void set_tool(enum tool t)
 static void toggle_play(void)
 {
     if (!playing) {
+        material_editing = 0;
         memcpy(&play_snapshot, scene, sizeof(play_snapshot));
         scene->animate = 1;
         playing = 1;
@@ -1729,17 +1940,20 @@ static void handle_click(int x, int y)
     int before = scene->selected;
     klog("UI click at (%d,%d) region=%s open_menu=%d", x, y, region_name(x, y), open_menu);
     commit_prop_edit(1);
+    commit_material_edit(1);
     if (handle_menu_click(x, y)) return;
 
     focus = FOCUS_NONE;
     if (rect_contains(r_hier, x, y)) {
+        material_editing = 0;
         handle_hierarchy_click(x, y);
     } else if (rect_contains(r_toolbar, x, y)) {
         handle_toolbar_click(x, y);
     } else if (rect_contains(r_view, x, y)) {
         handle_viewport_press(x, y);
     } else if (rect_contains(r_props, x, y)) {
-        handle_props_click(x, y);
+        if (material_editing) handle_material_props_click(x, y);
+        else handle_props_click(x, y);
     } else if (rect_contains(r_ai, x, y)) {
         focus = FOCUS_AI;
         klog("UI ai input focused");
@@ -1754,6 +1968,10 @@ static void handle_click(int x, int y)
 
 static void handle_key(int key)
 {
+    if (focus == FOCUS_MATERIAL_NAME || focus == FOCUS_MATERIAL_VALUE) {
+        handle_material_key(key);
+        return;
+    }
     if (focus == FOCUS_PROP) {
         handle_prop_key(key);
         return;
@@ -1817,6 +2035,8 @@ void ui_update(void)
         scene->camera_distance = clamp_int(scene->camera_distance - steps * 40, 250, 1600);
         klog("UI zoom distance %d", scene->camera_distance);
     }
+    if (m->wheel && open_menu < 0 && active_tab == 1 && rect_contains(r_tabs, m->x, m->y))
+        material_page(m->wheel > 0 ? -1 : 1);
 
     if (m->left_pressed) handle_click(m->x, m->y);
     if (!m->left && dragging == DRAG_PROP) {
@@ -1962,7 +2182,9 @@ static void draw_toolbar(void)
         }
     }
     struct rect sw = paint_swatch_rect();
-    render_material_ball(sw.x + sw.w / 2, sw.y + sw.h / 2, sw.h / 2, &scene->materials[paint_material]);
+    struct material effective;
+    scene_material_resolve(scene, paint_material, &effective);
+    render_material_ball(sw.x + sw.w / 2, sw.y + sw.h / 2, sw.h / 2, &effective);
     char label[40];
     k_format(label, sizeof(label), "Paint: %s", scene->materials[paint_material].name);
     gfx_text(sw.x + sw.w + 8, r_toolbar.y + (TOOLBAR_H - 8) / 2, label, C_DIM);
@@ -2045,9 +2267,69 @@ static void draw_bar(int x, int y, int w, int value, uint32_t color)
     gfx_fill_rect(x, y, w * value / 100, 4, color);
 }
 
+static void draw_material_properties(void)
+{
+    const struct mouse_state *mouse = input_mouse();
+    const struct material *m = &scene->materials[paint_material];
+    int parent = scene->material_parent[paint_material] - 1;
+    draw_panel(r_props, "MATERIAL EDITOR");
+    gfx_text(r_props.x + 10, r_props.y + HEADER_H + 10, parent < 0 ? "Base material" : "Material preset", C_ACCENT);
+    gfx_text(r_props.x + 10, prop_row_y(0) + 5, "Name", C_DIM);
+    gfx_fill_rect(prop_value_rect(0).x, prop_row_y(0), 110, 17, rgb(22, 24, 30));
+    if (focus == FOCUS_MATERIAL_NAME) {
+        struct rect r = prop_value_rect(0);
+        gfx_rect(r.x, r.y, r.w, r.h, C_ACCENT);
+    }
+    struct rect name_clip = prop_value_rect(0);
+    gfx_set_clip(name_clip);
+    gfx_text(name_clip.x + 6, name_clip.y + 5,
+             focus == FOCUS_MATERIAL_NAME ? material_input : m->name, C_TEXT);
+    gfx_reset_clip();
+    gfx_text(r_props.x + 10, prop_row_y(1) + 5, "Base", C_DIM);
+    gfx_text(prop_value_rect(1).x + 6, prop_row_y(1) + 5,
+             parent < 0 ? "(none)" : scene->materials[parent].name, C_TEXT);
+    gfx_text(r_props.x + 10, prop_row_y(2) + 5, "Color", C_DIM);
+    struct material effective;
+    scene_material_resolve(scene, paint_material, &effective);
+    gfx_fill_rect(prop_value_rect(2).x + 4, prop_row_y(2) + 3, 50, 11, effective.base_color);
+    if (parent >= 0) {
+        struct rect b = material_override_rect(2);
+        draw_button(b, scene->material_overrides[paint_material] & MATERIAL_OVERRIDE_COLOR ? "O" : "I",
+                    rect_contains(b, mouse->x, mouse->y));
+    }
+    static const char *const labels[] = {"Red", "Green", "Blue", "Roughness", "Metallic"};
+    for (int field = M_RED; field <= M_METALLIC; field++) {
+        int row = field + 3;
+        int y = prop_row_y(row);
+        struct rect value = prop_value_rect(row), minus = prop_minus(row), plus = prop_plus(row);
+        gfx_text(r_props.x + 10, y + 5, labels[field], C_DIM);
+        gfx_fill_rect(value.x, y, value.w, value.h, rgb(22, 24, 30));
+        if (focus == FOCUS_MATERIAL_VALUE && material_field == field)
+            gfx_rect(value.x, value.y, value.w, value.h, C_ACCENT);
+        char text[16];
+        if (focus == FOCUS_MATERIAL_VALUE && material_field == field)
+            k_strcpy(text, material_input, sizeof(text));
+        else k_format(text, sizeof(text), "%d", material_field_value(field));
+        gfx_text(value.x + 6, y + 5, text, C_TEXT);
+        draw_button(minus, "-", rect_contains(minus, mouse->x, mouse->y));
+        draw_button(plus, "+", rect_contains(plus, mouse->x, mouse->y));
+        if (parent >= 0 && field >= M_ROUGHNESS) {
+            struct rect b = material_override_rect(row);
+            draw_button(b, scene->material_overrides[paint_material] & material_field_mask(field) ? "O" : "I",
+                        rect_contains(b, mouse->x, mouse->y));
+        }
+    }
+    if (parent >= 0) gfx_text(r_props.x + 10, prop_row_y(8) + 8, "I = inherit, O = override", C_DIM);
+    gfx_text(r_props.x + 10, prop_row_y(9) + 8, "Click value to type; Enter applies.", C_DIM);
+}
+
 static void draw_properties(void)
 {
     char value[40];
+    if (material_editing) {
+        draw_material_properties();
+        return;
+    }
     draw_panel(r_props, "PROPERTIES");
     struct scene_object *o = scene_selected(scene);
     if (o == 0) {
@@ -2062,7 +2344,9 @@ static void draw_properties(void)
     const struct mouse_state *m = input_mouse();
     enum prop_id rows[PROP_MAX_ROWS];
     int n = prop_rows(o, rows);
-    const struct material *mat = &scene->materials[o->material];
+    struct material effective;
+    scene_material_resolve(scene, o->material, &effective);
+    const struct material *mat = &effective;
     for (int row = 0; row < n; row++) {
         enum prop_id id = rows[row];
         struct rect minus = prop_minus(row);
@@ -2229,13 +2513,22 @@ static void draw_asset_tiles(const struct mouse_state *m)
 static void draw_material_tiles(const struct mouse_state *m)
 {
     struct scene_object *sel = scene_selected(scene);
-    for (int i = 0; i < scene_material_count(scene); i++) {
+    int end = material_offset + material_page_size();
+    if (end > scene_material_count(scene)) end = scene_material_count(scene);
+    for (int i = material_offset; i < end; i++) {
         struct rect t = mat_tile_rect(i);
         if (t.x + t.w > r_tabs.x + r_tabs.w) break;
         int in_use = sel != 0 && is_surface(sel) && sel->material == i;
         draw_tile_frame(t, scene->materials[i].name, rect_contains(t, m->x, m->y), i == paint_material);
         if (in_use) gfx_rect(t.x + 1, t.y + 1, t.w - 2, t.h - 2, rgb(255, 210, 80));
-        render_material_ball(t.x + t.w / 2, t.y + 40, 28, &scene->materials[i]);
+        struct material effective;
+        scene_material_resolve(scene, i, &effective);
+        render_material_ball(t.x + t.w / 2, t.y + 40, 28, &effective);
+    }
+    static const char *const labels[] = {"New", "Preset", "Edit/Done", "< Prev", "Next >", "Duplicate"};
+    for (int i = 0; i < 6; i++) {
+        struct rect b = material_button(i);
+        draw_button(b, labels[i], rect_contains(b, m->x, m->y));
     }
 }
 

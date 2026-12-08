@@ -135,6 +135,30 @@ static void test_light_alpha(void)
     assert(image_difference() == 0);
 }
 
+static void test_material_preset_rendering(void)
+{
+    struct scene s;
+    int cube, light;
+    setup(&s, &cube, &light);
+    s.objects[light].used = 0;
+    int preset = scene_material_create(&s, 0, 1);
+    assert(preset >= 0);
+    s.objects[cube].material = preset;
+    draw(&s);
+    memcpy(reference, framebuffer, sizeof(reference));
+    s.materials[0].base_color = 0xff2000;
+    draw(&s);
+    assert(image_difference() > 100);
+    assert(scene_object_color(&s, &s.objects[cube]) == 0xff2000);
+    s.materials[preset].base_color = 0x00ff00;
+    s.material_overrides[preset] = MATERIAL_OVERRIDE_COLOR;
+    draw(&s);
+    memcpy(reference, framebuffer, sizeof(reference));
+    s.materials[0].base_color = 0x0000ff;
+    draw(&s);
+    assert(image_difference() == 0);
+}
+
 static void test_shadows(void)
 {
     struct scene s;
@@ -489,6 +513,7 @@ int main(int argc, char **argv)
     gfx_init(framebuffer, WIDTH, HEIGHT, WIDTH * 4);
     test_lighting();
     test_light_alpha();
+    test_material_preset_rendering();
     test_shadows();
     test_multiple_lights_and_clipping();
     test_depth_rasterizer();

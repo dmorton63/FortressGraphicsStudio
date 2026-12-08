@@ -212,6 +212,48 @@ int scene_material_count(const struct scene *s)
     return n;
 }
 
+int scene_material_create(struct scene *s, int source, int preset)
+{
+    int count = scene_material_count(s);
+    if (count >= SCENE_MAX_MATERIALS || source < 0 || source >= count ||
+        (preset && s->material_parent[source])) return -1;
+    struct material *m = &s->materials[count];
+    scene_material_resolve(s, source, m);
+    m->used = 0;
+    s->material_parent[count] = preset ? source + 1 : 0;
+    s->material_overrides[count] = 0;
+    for (int n = count + 1; ; n++) {
+        k_format(m->name, sizeof(m->name), "%s_%d", preset ? "Preset" : "Material", n);
+        if (scene_find_material(s, m->name) < 0) break;
+    }
+    m->used = 1;
+    return count;
+}
+
+int scene_material_duplicate(struct scene *s, int source)
+{
+    int index = scene_material_create(s, source, 0);
+    if (index < 0) return -1;
+    s->materials[index].base_color = s->materials[source].base_color;
+    s->materials[index].roughness = s->materials[source].roughness;
+    s->materials[index].metallic = s->materials[source].metallic;
+    s->material_parent[index] = s->material_parent[source];
+    s->material_overrides[index] = s->material_overrides[source];
+    return index;
+}
+
+void scene_material_resolve(const struct scene *s, int index, struct material *out)
+{
+    if (index < 0 || index >= SCENE_MAX_MATERIALS || !s->materials[index].used) index = 0;
+    *out = s->materials[index];
+    int parent = s->material_parent[index] - 1;
+    if (parent < 0) return;
+    unsigned int mask = s->material_overrides[index];
+    if (!(mask & MATERIAL_OVERRIDE_COLOR)) out->base_color = s->materials[parent].base_color;
+    if (!(mask & MATERIAL_OVERRIDE_ROUGHNESS)) out->roughness = s->materials[parent].roughness;
+    if (!(mask & MATERIAL_OVERRIDE_METALLIC)) out->metallic = s->materials[parent].metallic;
+}
+
 struct scene_object *scene_selected(struct scene *s)
 {
     if (s->selected < 0 || s->selected >= SCENE_MAX_OBJECTS) return 0;
@@ -230,7 +272,9 @@ uint32_t scene_object_color(const struct scene *s, const struct scene_object *o)
 {
     if (o->kind == OBJECT_LIGHT) return o->light_color;
     if (o->kind == OBJECT_EMPTY) return 0x828898;
-    return scene_object_material(s, o)->base_color;
+    struct material resolved;
+    scene_material_resolve(s, o->material, &resolved);
+    return resolved.base_color;
 }
 
 const char *scene_kind_name(const struct scene_object *o)

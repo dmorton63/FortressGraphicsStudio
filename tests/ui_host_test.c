@@ -125,6 +125,69 @@ static void test_view_modes(struct scene *scene, uint32_t *pixels)
     free(solid);
 }
 
+static void test_material_editor(struct scene *scene)
+{
+    scene_reset(scene);
+    scene->animate = 0;
+    click(120, 630); /* Materials tab */
+    click(20, 765);  /* New base */
+    assert(scene_material_count(scene) == 16);
+    click(1090, 105);
+    type("TestBase");
+    assert(!strcmp(scene->materials[15].name, "TestBase"));
+    click(1090, 165);
+    type("123");
+    assert((scene->materials[15].base_color >> 16) == 123);
+    click(1090, 225);
+    type("70");
+    assert(scene->materials[15].roughness == 70);
+    click(110, 765); /* Preset of selected base */
+    assert(scene_material_count(scene) == 17 && scene->material_parent[16] == 16);
+    assert(scene->material_overrides[16] == 0);
+    click(1055, 145); /* Override color */
+    assert(scene->material_overrides[16] == MATERIAL_OVERRIDE_COLOR);
+    click(1090, 165);
+    type("10");
+    assert((scene->materials[16].base_color >> 16) == 10);
+    click(1055, 225); /* Override roughness */
+    click(1090, 225);
+    type("25");
+    assert(scene->materials[16].roughness == 25);
+    scene->materials[15].roughness = 90;
+    struct material effective;
+    scene_material_resolve(scene, 16, &effective);
+    assert(effective.roughness == 25);
+    click(1055, 225); /* Return roughness to inherited. */
+    scene_material_resolve(scene, 16, &effective);
+    assert(effective.roughness == 90);
+    click(1170, 660); /* Apply visible preset to selected object. */
+    assert(scene_selected(scene)->material == 16);
+    click(110, 765); /* Presets cannot be parents. */
+    assert(scene_material_count(scene) == 17);
+    click(470, 765); /* Duplicate preset */
+    assert(scene_material_count(scene) == 18 && scene->material_parent[17] == 16 &&
+           scene->material_overrides[17] == MATERIAL_OVERRIDE_COLOR);
+    click(1090, 105);
+    type("TestBase"); /* Duplicate names are rejected. */
+    assert(strcmp(scene->materials[17].name, "TestBase"));
+    click(200, 765); /* Done */
+    press(' ');
+    click(20, 765);
+    assert(scene_material_count(scene) == 18);
+    press(' ');
+    click(10, 86); /* Return to object properties. */
+    click(1090, 305);
+    ui_update();
+    type("33");
+    assert(scene->materials[16].roughness == 33 &&
+           (scene->material_overrides[16] & MATERIAL_OVERRIDE_ROUGHNESS));
+    while (scene_material_count(scene) < SCENE_MAX_MATERIALS)
+        assert(scene_material_create(scene, 0, 0) >= 0);
+    press(KEY_TAB);
+    type("list materials");
+    press(KEY_ESCAPE);
+}
+
 int main(void)
 {
     struct scene scene;
@@ -233,6 +296,7 @@ int main(void)
     assert(light->light_alpha == 20);
     click(1090, 190); /* Presets must not overwrite alpha. */
     assert(light->light_alpha == 20);
+    test_material_editor(&scene);
     ui_draw();
     gfx_present();
     free(pixels);

@@ -85,7 +85,7 @@ int main(void)
     assert(n && n <= SCENE_FILE_MAX_SIZE);
     assert(!scene_file_encode(&s, file, n - 1, &written) && written == 0);
     assert(scene_file_encode(&s, file, sizeof(file), &written) && written == n);
-    assert(!memcmp(file, "FSCN\3\0\0\0", 8));
+    assert(!memcmp(file, "FSCN\4\0\0\0", 8));
 
     /* Load must replace, not append to, the pool. */
     assert(mesh_replace_pool(0, 0));
@@ -110,17 +110,24 @@ int main(void)
     assert(scene_file_encode(&s, snapshot, sizeof(snapshot), &written) && written == n);
     assert(!memcmp(file, snapshot, n));
     before = s;
-    memcpy(bad, file, n - 4);
+    size_t legacy = n - (4 + 2 * 8);
+    memcpy(bad, file, legacy);
+    u32(bad + 4, 3);
+    u32(bad + 8, (uint32_t)legacy);
+    fix_crc(bad, legacy);
+    assert(scene_file_decode(&s, bad, legacy));
+    assert(s.objects[7].light_alpha == 128 && !s.material_parent[0]);
+    memcpy(bad, file, legacy - 4);
     u32(bad + 4, 2);
-    u32(bad + 8, (uint32_t)n - 4);
-    fix_crc(bad, n - 4);
-    assert(scene_file_decode(&s, bad, n - 4));
+    u32(bad + 8, (uint32_t)legacy - 4);
+    fix_crc(bad, legacy - 4);
+    assert(scene_file_decode(&s, bad, legacy - 4));
     assert(s.objects[7].light_alpha == 255 && s.objects[7].spotlight && s.objects[7].cone == 45);
-    memcpy(bad, file, n - 16);
+    memcpy(bad, file, legacy - 16);
     u32(bad + 4, 1);
-    u32(bad + 8, (uint32_t)n - 16);
-    fix_crc(bad, n - 16);
-    assert(scene_file_decode(&s, bad, n - 16));
+    u32(bad + 8, (uint32_t)legacy - 16);
+    fix_crc(bad, legacy - 16);
+    assert(scene_file_decode(&s, bad, legacy - 16));
     assert(!s.objects[7].spotlight && s.objects[7].cone == 60 && s.objects[7].cast_shadows);
     assert(s.objects[7].light_alpha == 255);
     assert(scene_file_decode(&s, file, n));
@@ -132,7 +139,7 @@ int main(void)
     }
     memcpy(bad, file, n); bad[n - 1] ^= 1;
     assert(!scene_file_decode(&s, bad, n)); unchanged(&s, &before, n);
-    memcpy(bad, file, n); bad[4] = 4;
+    memcpy(bad, file, n); bad[4] = 5;
     assert(!scene_file_decode(&s, bad, n)); unchanged(&s, &before, n);
     memcpy(bad, file, n); bad[n] = 0;
     assert(!scene_file_decode(&s, bad, n + 1)); unchanged(&s, &before, n);
@@ -148,10 +155,13 @@ int main(void)
     reject_field(&s, &before, n, 464, MESH_MAX + 1);
     reject_field(&s, &before, n, 484, MESH_MAX_VERTICES + 1);
     reject_field(&s, &before, n, 492, 1025);     /* half-height */
-    reject_field(&s, &before, n, n - 16, 2);
-    reject_field(&s, &before, n, n - 12, 9);
-    reject_field(&s, &before, n, n - 8, 2);
-    reject_field(&s, &before, n, n - 4, 256);
+    reject_field(&s, &before, n, legacy - 16, 2);
+    reject_field(&s, &before, n, legacy - 12, 9);
+    reject_field(&s, &before, n, legacy - 8, 2);
+    reject_field(&s, &before, n, legacy - 4, 256);
+    reject_field(&s, &before, n, legacy, SCENE_MAX_MATERIALS);
+    reject_field(&s, &before, n, legacy + 4, 1); /* Self parent. */
+    reject_field(&s, &before, n, legacy + 8, 8); /* Unknown override bit. */
     memcpy(bad, file, n); memset(bad + 172, 'X', SCENE_NAME_LEN); fix_crc(bad, n);
     assert(!scene_file_decode(&s, bad, n)); unchanged(&s, &before, n);
     memcpy(bad, file, n); bad[496] = 1; bad[497] = 4; fix_crc(bad, n);
@@ -235,6 +245,48 @@ int main(void)
         assert(s.objects[key].light_color == 0x123456 && s.objects[key].light_alpha == 0);
         assert(s.objects[fill].light_alpha == 173);
         assert(mesh_count() == 3 && mesh_find("torus") == 2);
+    }
+    {
+        scene_reset(&s);
+        int base = scene_material_create(&s, 0, 0);
+        int preset = scene_material_create(&s, base, 1);
+        assert(base == 15 && preset == 16);
+        assert(scene_material_create(&s, preset, 1) == -1);
+        s.materials[base].base_color = 0x123456;
+        s.materials[base].roughness = 77;
+        s.materials[preset].metallic = 88;
+        s.material_overrides[preset] = MATERIAL_OVERRIDE_METALLIC;
+        s.objects[0].material = preset;
+        struct material effective;
+        scene_material_resolve(&s, preset, &effective);
+        assert(effective.base_color == 0x123456 && effective.roughness == 77 && effective.metallic == 88);
+        int duplicate = scene_material_duplicate(&s, preset);
+        assert(duplicate == 17 && s.material_parent[duplicate] == base + 1 &&
+               s.material_overrides[duplicate] == MATERIAL_OVERRIDE_METALLIC);
+        assert(scene_file_encode(&s, file, sizeof(file), &n));
+        before = s;
+        memcpy(bad, file, n);
+        u32(bad + n - 18 * 8 + base * 8, (uint32_t)preset + 1);
+        fix_crc(bad, n);
+        assert(!scene_file_decode(&s, bad, n));
+        assert(!memcmp(&s, &before, sizeof(s)));
+        s.materials[base].base_color = 0;
+        assert(scene_file_decode(&s, file, n));
+        assert(s.objects[0].material == preset && s.material_parent[preset] == base + 1);
+        scene_material_resolve(&s, preset, &effective);
+        assert(effective.base_color == 0x123456 && effective.roughness == 77 && effective.metallic == 88);
+        s.materials[base].roughness = 12;
+        scene_material_resolve(&s, duplicate, &effective);
+        assert(effective.roughness == 12 && effective.metallic == 88);
+        s.material_parent[base] = preset + 1;
+        assert(scene_file_size(&s) == 0);
+        s.material_parent[base] = 0;
+        while (scene_material_count(&s) < SCENE_MAX_MATERIALS)
+            assert(scene_material_create(&s, base, 0) >= 0);
+        assert(scene_material_create(&s, base, 0) == -1);
+        assert(scene_file_encode(&s, file, sizeof(file), &n));
+        assert(scene_file_decode(&s, file, n));
+        assert(scene_material_count(&s) == SCENE_MAX_MATERIALS);
     }
     puts("scene_file_test: ok");
     return 0;
