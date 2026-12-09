@@ -175,7 +175,7 @@ static void test_material_editor(struct scene *scene)
     click(20, 765);
     assert(scene_material_count(scene) == 18);
     press(' ');
-    click(10, 86); /* Return to object properties. */
+    click(46, 78); /* Return to element properties. */
     click(1090, 305);
     ui_update();
     type("33");
@@ -197,6 +197,11 @@ int main(void)
     scene_reset(&scene);
     scene.animate = 0;
     ui_init(&scene);
+    click(14, 78); /* Expand the first hierarchy element. */
+    assert(scene_selected(&scene) == &scene.objects[0]);
+    click(46, 94); /* Select its Transform component. */
+    assert(scene_selected(&scene) == &scene.objects[0]);
+    click(14, 78); /* Collapse the hierarchy element. */
     test_view_modes(&scene, pixels);
     mouse.x = 500; mouse.y = 300; mouse.wheel = 1;
     ui_update();

@@ -183,6 +183,18 @@ static struct rect r_toolbar;
 static int last_mouse_x;
 static int last_mouse_y;
 
+enum hierarchy_component {
+    HIERARCHY_ELEMENT,
+    HIERARCHY_TRANSFORM,
+    HIERARCHY_MESH,
+    HIERARCHY_MATERIAL,
+    HIERARCHY_LIGHT,
+};
+
+static int hierarchy_expanded[SCENE_MAX_OBJECTS];
+static int hierarchy_component_object = -1;
+static enum hierarchy_component hierarchy_component = HIERARCHY_ELEMENT;
+
 static char chat[CHAT_LINES][CHAT_COLS];
 static uint32_t chat_color[CHAT_LINES];
 static int chat_count;
@@ -1134,16 +1146,56 @@ static int handle_menu_click(int x, int y)
 
 static void handle_hierarchy_click(int x, int y)
 {
-    (void)x;
     int row = (y - r_hier.y - HEADER_H - 4) / ROW_H;
     int visible = 0;
     for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
         if (!scene->objects[i].used) continue;
         if (visible == row) {
+            if (x >= r_hier.x + 6 && x < r_hier.x + 22) {
+                hierarchy_expanded[i] = !hierarchy_expanded[i];
+                return;
+            }
             scene->selected = i;
+            hierarchy_component_object = i;
+            hierarchy_component = HIERARCHY_ELEMENT;
             return;
         }
         visible++;
+        if (!hierarchy_expanded[i]) continue;
+
+        if (visible == row) {
+            scene->selected = i;
+            hierarchy_component_object = i;
+            hierarchy_component = HIERARCHY_TRANSFORM;
+            return;
+        }
+        visible++;
+
+        struct scene_object *o = &scene->objects[i];
+        if (o->kind == OBJECT_LIGHT) {
+            if (visible == row) {
+                scene->selected = i;
+                hierarchy_component_object = i;
+                hierarchy_component = HIERARCHY_LIGHT;
+                return;
+            }
+            visible++;
+        } else if (o->kind != OBJECT_EMPTY) {
+            if (visible == row) {
+                scene->selected = i;
+                hierarchy_component_object = i;
+                hierarchy_component = HIERARCHY_MESH;
+                return;
+            }
+            visible++;
+            if (visible == row) {
+                scene->selected = i;
+                hierarchy_component_object = i;
+                hierarchy_component = HIERARCHY_MATERIAL;
+                return;
+            }
+            visible++;
+        }
     }
 }
 
@@ -1187,6 +1239,47 @@ static const char *prop_labels[P_COUNT] = {
 static int prop_rows(const struct scene_object *o, enum prop_id *rows)
 {
     int n = 0;
+    if (hierarchy_component_object == scene_find(scene, o->name) &&
+        hierarchy_component != HIERARCHY_ELEMENT) {
+        if (hierarchy_component == HIERARCHY_TRANSFORM) {
+            rows[n++] = P_POS_X;
+            rows[n++] = P_POS_Y;
+            rows[n++] = P_POS_Z;
+            if (o->kind != OBJECT_LIGHT) {
+                rows[n++] = P_SCALE;
+                rows[n++] = P_STRETCH;
+                rows[n++] = P_ROT_X;
+                rows[n++] = P_ROT_Y;
+                rows[n++] = P_ROT_Z;
+                rows[n++] = P_SPIN;
+            } else {
+                rows[n++] = P_ROT_X;
+                rows[n++] = P_ROT_Y;
+            }
+            return n;
+        }
+        if (hierarchy_component == HIERARCHY_MESH) return n;
+        if (hierarchy_component == HIERARCHY_MATERIAL) {
+            if (is_surface(o)) {
+                rows[n++] = P_MATERIAL;
+                rows[n++] = P_ROUGHNESS;
+                rows[n++] = P_METALLIC;
+            }
+            return n;
+        }
+        if (hierarchy_component == HIERARCHY_LIGHT && o->kind == OBJECT_LIGHT) {
+            rows[n++] = P_SPOTLIGHT;
+            rows[n++] = P_INTENSITY;
+            rows[n++] = P_LIGHT_COLOR;
+            rows[n++] = P_CONE;
+            rows[n++] = P_SHADOWS;
+            rows[n++] = P_LIGHT_RED;
+            rows[n++] = P_LIGHT_GREEN;
+            rows[n++] = P_LIGHT_BLUE;
+            rows[n++] = P_LIGHT_ALPHA;
+            return n;
+        }
+    }
     rows[n++] = P_POS_X;
     rows[n++] = P_POS_Y;
     rows[n++] = P_POS_Z;
@@ -2199,15 +2292,43 @@ static void draw_hierarchy(void)
         struct scene_object *o = &scene->objects[i];
         if (!o->used) continue;
         if (i == scene->selected) gfx_fill_rect(r_hier.x + 2, y, r_hier.w - 4, ROW_H, C_SELECT);
+        gfx_text(r_hier.x + 8, y + 4, hierarchy_expanded[i] ? "-" : "+", C_TEXT);
         uint32_t swatch = o->kind != OBJECT_EMPTY ? scene_object_color(scene, o) : C_DIM;
         if (o->kind == OBJECT_LIGHT) {
-            gfx_fill_rect(r_hier.x + 11, y + 5, 6, 6, swatch);
-            gfx_rect(r_hier.x + 9, y + 3, 10, 10, swatch);
+            gfx_fill_rect(r_hier.x + 31, y + 5, 6, 6, swatch);
+            gfx_rect(r_hier.x + 29, y + 3, 10, 10, swatch);
         } else {
-            gfx_fill_rect(r_hier.x + 10, y + 4, 8, 8, swatch);
+            gfx_fill_rect(r_hier.x + 30, y + 4, 8, 8, swatch);
         }
-        gfx_text(r_hier.x + 26, y + 4, o->name, C_TEXT);
+        gfx_text(r_hier.x + 46, y + 4, o->name, C_TEXT);
         y += ROW_H;
+        if (!hierarchy_expanded[i]) continue;
+        if (y + ROW_H >= r_hier.y + r_hier.h) break;
+
+        int selected_component = i == hierarchy_component_object ? hierarchy_component : HIERARCHY_ELEMENT;
+        if (selected_component == HIERARCHY_TRANSFORM)
+            gfx_fill_rect(r_hier.x + 24, y, r_hier.w - 26, ROW_H, C_SELECT);
+        gfx_text(r_hier.x + 46, y + 4, "Transform", C_TEXT);
+        y += ROW_H;
+
+        if (o->kind == OBJECT_LIGHT) {
+            if (y + ROW_H >= r_hier.y + r_hier.h) break;
+            if (selected_component == HIERARCHY_LIGHT)
+                gfx_fill_rect(r_hier.x + 24, y, r_hier.w - 26, ROW_H, C_SELECT);
+            gfx_text(r_hier.x + 46, y + 4, "Light", C_TEXT);
+            y += ROW_H;
+        } else if (o->kind != OBJECT_EMPTY) {
+            if (y + ROW_H >= r_hier.y + r_hier.h) break;
+            if (selected_component == HIERARCHY_MESH)
+                gfx_fill_rect(r_hier.x + 24, y, r_hier.w - 26, ROW_H, C_SELECT);
+            gfx_text(r_hier.x + 46, y + 4, "Mesh", C_TEXT);
+            y += ROW_H;
+            if (y + ROW_H >= r_hier.y + r_hier.h) break;
+            if (selected_component == HIERARCHY_MATERIAL)
+                gfx_fill_rect(r_hier.x + 24, y, r_hier.w - 26, ROW_H, C_SELECT);
+            gfx_text(r_hier.x + 46, y + 4, "Materials", C_TEXT);
+            y += ROW_H;
+        }
     }
 }
 
