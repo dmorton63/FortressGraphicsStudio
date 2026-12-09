@@ -124,7 +124,7 @@ static struct scene *scene;
 static int screen_w;
 static int screen_h;
 
-static struct rect r_menu, r_hier, r_info, r_view, r_props, r_ai, r_tabs, r_status;
+static struct rect r_menu, r_hier, r_info, r_view, r_props, r_props_nav, r_props_values, r_ai, r_tabs, r_status;
 static struct rect r_ai_input;
 
 static int open_menu = -1;
@@ -191,9 +191,10 @@ enum hierarchy_component {
     HIERARCHY_LIGHT,
 };
 
-static int hierarchy_expanded[SCENE_MAX_OBJECTS];
 static int hierarchy_component_object = -1;
-static enum hierarchy_component hierarchy_component = HIERARCHY_ELEMENT;
+static enum hierarchy_component hierarchy_component = HIERARCHY_TRANSFORM;
+
+static void select_scene_object(int index);
 
 static char chat[CHAT_LINES][CHAT_COLS];
 static uint32_t chat_color[CHAT_LINES];
@@ -270,16 +271,19 @@ static void layout(void)
     int body_y = MENU_H + TOOLBAR_H;
     int body_h = screen_h - body_y - TABS_H - STATUS_H;
     int left_top_h = body_h * 3 / 5;
-    int right_top_h = body_h * 53 / 100;
-    if (right_top_h < 300) right_top_h = 300;
+    int inspector_nav_h = 150;
+    if (inspector_nav_h > body_h / 3) inspector_nav_h = body_h / 3;
 
     r_menu = (struct rect){0, 0, screen_w, MENU_H};
     r_toolbar = (struct rect){0, MENU_H, screen_w, TOOLBAR_H};
     r_hier = (struct rect){0, body_y, LEFT_W, left_top_h};
     r_info = (struct rect){0, body_y + left_top_h, LEFT_W, body_h - left_top_h};
     r_view = (struct rect){LEFT_W, body_y, screen_w - LEFT_W - RIGHT_W, body_h};
-    r_props = (struct rect){screen_w - RIGHT_W, body_y, RIGHT_W, right_top_h};
-    r_ai = (struct rect){screen_w - RIGHT_W, body_y + right_top_h, RIGHT_W, body_h - right_top_h};
+    r_props = (struct rect){screen_w - RIGHT_W, body_y, RIGHT_W, body_h};
+    r_props_nav = (struct rect){r_props.x, r_props.y, r_props.w, inspector_nav_h};
+    r_props_values = (struct rect){r_props.x, r_props.y + inspector_nav_h, r_props.w,
+                                   r_props.h - inspector_nav_h};
+    r_ai = (struct rect){0, 0, 0, 0};
     r_tabs = (struct rect){0, body_y + body_h, screen_w, TABS_H};
     r_status = (struct rect){0, screen_h - STATUS_H, screen_w, STATUS_H};
     r_ai_input = (struct rect){r_ai.x + 6, r_ai.y + r_ai.h - 26, r_ai.w - 12, 20};
@@ -946,7 +950,7 @@ static void ai_execute(const char *raw)
     if (word_is(verb, v_select)) {
         int idx = t.count > 1 ? scene_find(scene, t.word[1]) : -1;
         if (idx >= 0) {
-            scene->selected = idx;
+            select_scene_object(idx);
             k_format(msg, sizeof(msg), "Selected %s.", scene->objects[idx].name);
             ai_reply(msg);
         } else {
@@ -1144,58 +1148,26 @@ static int handle_menu_click(int x, int y)
     return 0;
 }
 
+static void select_scene_object(int index)
+{
+    if (index < 0 || index >= SCENE_MAX_OBJECTS || !scene->objects[index].used) return;
+    scene->selected = index;
+    hierarchy_component_object = index;
+    hierarchy_component = HIERARCHY_TRANSFORM;
+}
+
 static void handle_hierarchy_click(int x, int y)
 {
+    (void)x;
     int row = (y - r_hier.y - HEADER_H - 4) / ROW_H;
     int visible = 0;
     for (int i = 0; i < SCENE_MAX_OBJECTS; i++) {
         if (!scene->objects[i].used) continue;
         if (visible == row) {
-            if (x >= r_hier.x + 6 && x < r_hier.x + 22) {
-                hierarchy_expanded[i] = !hierarchy_expanded[i];
-                return;
-            }
-            scene->selected = i;
-            hierarchy_component_object = i;
-            hierarchy_component = HIERARCHY_ELEMENT;
+            select_scene_object(i);
             return;
         }
         visible++;
-        if (!hierarchy_expanded[i]) continue;
-
-        if (visible == row) {
-            scene->selected = i;
-            hierarchy_component_object = i;
-            hierarchy_component = HIERARCHY_TRANSFORM;
-            return;
-        }
-        visible++;
-
-        struct scene_object *o = &scene->objects[i];
-        if (o->kind == OBJECT_LIGHT) {
-            if (visible == row) {
-                scene->selected = i;
-                hierarchy_component_object = i;
-                hierarchy_component = HIERARCHY_LIGHT;
-                return;
-            }
-            visible++;
-        } else if (o->kind != OBJECT_EMPTY) {
-            if (visible == row) {
-                scene->selected = i;
-                hierarchy_component_object = i;
-                hierarchy_component = HIERARCHY_MESH;
-                return;
-            }
-            visible++;
-            if (visible == row) {
-                scene->selected = i;
-                hierarchy_component_object = i;
-                hierarchy_component = HIERARCHY_MATERIAL;
-                return;
-            }
-            visible++;
-        }
     }
 }
 
@@ -1315,7 +1287,7 @@ static int prop_row_y(int row)
 {
     const struct scene_object *o = scene_selected(scene);
     int row_height = o && o->kind == OBJECT_LIGHT ? 17 : PROP_ROW_H;
-    return r_props.y + HEADER_H + 30 + row * row_height;
+    return r_props_values.y + 30 + row * row_height;
 }
 
 static struct rect prop_minus(int row)
@@ -1534,6 +1506,33 @@ static void update_prop_drag(const struct mouse_state *m)
     int button, num, den;
     prop_steps(prop_drag_id, &button, &num, &den);
     set_prop_value(o, prop_drag_id, prop_drag_start_value + dx * num / den);
+}
+
+static void handle_inspector_click(int x, int y)
+{
+    struct scene_object *o = scene_selected(scene);
+    if (o == 0) return;
+    hierarchy_component_object = scene->selected;
+    int yrow = r_props_nav.y + HEADER_H + 48;
+    struct rect transform = {r_props_nav.x + 10, yrow, r_props_nav.w - 20, ROW_H};
+    if (rect_contains(transform, x, y)) {
+        hierarchy_component = HIERARCHY_TRANSFORM;
+        return;
+    }
+    yrow += ROW_H;
+    if (o->kind == OBJECT_LIGHT) {
+        struct rect light = {r_props_nav.x + 10, yrow, r_props_nav.w - 20, ROW_H};
+        if (rect_contains(light, x, y)) hierarchy_component = HIERARCHY_LIGHT;
+    } else if (o->kind != OBJECT_EMPTY) {
+        struct rect mesh = {r_props_nav.x + 10, yrow, r_props_nav.w - 20, ROW_H};
+        if (rect_contains(mesh, x, y)) {
+            hierarchy_component = HIERARCHY_MESH;
+            return;
+        }
+        yrow += ROW_H;
+        struct rect material = {r_props_nav.x + 10, yrow, r_props_nav.w - 20, ROW_H};
+        if (rect_contains(material, x, y)) hierarchy_component = HIERARCHY_MATERIAL;
+    }
 }
 
 static void handle_props_click(int x, int y)
@@ -1937,7 +1936,7 @@ static void handle_viewport_press(int x, int y)
         if (current_tool != TOOL_PAINT) begin_orbit(x, y);
         return;
     }
-    scene->selected = picked;
+    select_scene_object(picked);
     struct scene_object *o = &scene->objects[picked];
 
     if (current_tool == TOOL_PAINT) {
@@ -2046,7 +2045,10 @@ static void handle_click(int x, int y)
         handle_viewport_press(x, y);
     } else if (rect_contains(r_props, x, y)) {
         if (material_editing) handle_material_props_click(x, y);
-        else handle_props_click(x, y);
+        else {
+            handle_inspector_click(x, y);
+            handle_props_click(x, y);
+        }
     } else if (rect_contains(r_ai, x, y)) {
         focus = FOCUS_AI;
         klog("UI ai input focused");
@@ -2292,43 +2294,15 @@ static void draw_hierarchy(void)
         struct scene_object *o = &scene->objects[i];
         if (!o->used) continue;
         if (i == scene->selected) gfx_fill_rect(r_hier.x + 2, y, r_hier.w - 4, ROW_H, C_SELECT);
-        gfx_text(r_hier.x + 8, y + 4, hierarchy_expanded[i] ? "-" : "+", C_TEXT);
         uint32_t swatch = o->kind != OBJECT_EMPTY ? scene_object_color(scene, o) : C_DIM;
         if (o->kind == OBJECT_LIGHT) {
-            gfx_fill_rect(r_hier.x + 31, y + 5, 6, 6, swatch);
-            gfx_rect(r_hier.x + 29, y + 3, 10, 10, swatch);
+            gfx_fill_rect(r_hier.x + 11, y + 5, 6, 6, swatch);
+            gfx_rect(r_hier.x + 9, y + 3, 10, 10, swatch);
         } else {
-            gfx_fill_rect(r_hier.x + 30, y + 4, 8, 8, swatch);
+            gfx_fill_rect(r_hier.x + 10, y + 4, 8, 8, swatch);
         }
-        gfx_text(r_hier.x + 46, y + 4, o->name, C_TEXT);
+        gfx_text(r_hier.x + 26, y + 4, o->name, C_TEXT);
         y += ROW_H;
-        if (!hierarchy_expanded[i]) continue;
-        if (y + ROW_H >= r_hier.y + r_hier.h) break;
-
-        int selected_component = i == hierarchy_component_object ? hierarchy_component : HIERARCHY_ELEMENT;
-        if (selected_component == HIERARCHY_TRANSFORM)
-            gfx_fill_rect(r_hier.x + 24, y, r_hier.w - 26, ROW_H, C_SELECT);
-        gfx_text(r_hier.x + 46, y + 4, "Transform", C_TEXT);
-        y += ROW_H;
-
-        if (o->kind == OBJECT_LIGHT) {
-            if (y + ROW_H >= r_hier.y + r_hier.h) break;
-            if (selected_component == HIERARCHY_LIGHT)
-                gfx_fill_rect(r_hier.x + 24, y, r_hier.w - 26, ROW_H, C_SELECT);
-            gfx_text(r_hier.x + 46, y + 4, "Light", C_TEXT);
-            y += ROW_H;
-        } else if (o->kind != OBJECT_EMPTY) {
-            if (y + ROW_H >= r_hier.y + r_hier.h) break;
-            if (selected_component == HIERARCHY_MESH)
-                gfx_fill_rect(r_hier.x + 24, y, r_hier.w - 26, ROW_H, C_SELECT);
-            gfx_text(r_hier.x + 46, y + 4, "Mesh", C_TEXT);
-            y += ROW_H;
-            if (y + ROW_H >= r_hier.y + r_hier.h) break;
-            if (selected_component == HIERARCHY_MATERIAL)
-                gfx_fill_rect(r_hier.x + 24, y, r_hier.w - 26, ROW_H, C_SELECT);
-            gfx_text(r_hier.x + 46, y + 4, "Materials", C_TEXT);
-            y += ROW_H;
-        }
     }
 }
 
@@ -2451,7 +2425,7 @@ static void draw_properties(void)
         draw_material_properties();
         return;
     }
-    draw_panel(r_props, "PROPERTIES");
+    draw_panel(r_props, "INSPECTOR");
     struct scene_object *o = scene_selected(scene);
     if (o == 0) {
         gfx_text(r_props.x + 10, r_props.y + HEADER_H + 10, "No selection", C_DIM);
@@ -2461,6 +2435,36 @@ static void draw_properties(void)
     const char *kind = scene_kind_name(o);
     if (o->kind == OBJECT_MESH && mesh_get(o->mesh) != 0) kind = mesh_get(o->mesh)->name;
     gfx_text(r_props.x + r_props.w - 10 - gfx_text_width(kind), r_props.y + HEADER_H + 10, kind, C_DIM);
+    gfx_text(r_props.x + 10, r_props.y + HEADER_H + 32, "Components", C_DIM);
+
+    hierarchy_component_object = scene->selected;
+    int component_y = r_props_nav.y + HEADER_H + 48;
+    struct rect transform = {r_props_nav.x + 10, component_y, r_props_nav.w - 20, ROW_H};
+    gfx_fill_rect(transform.x, transform.y, transform.w, transform.h,
+                  hierarchy_component == HIERARCHY_TRANSFORM ? C_SELECT : rgb(28, 30, 38));
+    gfx_text(transform.x + 8, transform.y + 4, "> Transform", C_TEXT);
+    component_y += ROW_H;
+    if (o->kind == OBJECT_LIGHT) {
+        struct rect light = {r_props_nav.x + 10, component_y, r_props_nav.w - 20, ROW_H};
+        gfx_fill_rect(light.x, light.y, light.w, light.h,
+                      hierarchy_component == HIERARCHY_LIGHT ? C_SELECT : rgb(28, 30, 38));
+        gfx_text(light.x + 8, light.y + 4, "> Light", C_TEXT);
+    } else if (o->kind != OBJECT_EMPTY) {
+        struct rect mesh = {r_props_nav.x + 10, component_y, r_props_nav.w - 20, ROW_H};
+        gfx_fill_rect(mesh.x, mesh.y, mesh.w, mesh.h,
+                      hierarchy_component == HIERARCHY_MESH ? C_SELECT : rgb(28, 30, 38));
+        gfx_text(mesh.x + 8, mesh.y + 4, "> Mesh", C_TEXT);
+        component_y += ROW_H;
+        struct rect material = {r_props_nav.x + 10, component_y, r_props_nav.w - 20, ROW_H};
+        gfx_fill_rect(material.x, material.y, material.w, material.h,
+                      hierarchy_component == HIERARCHY_MATERIAL ? C_SELECT : rgb(28, 30, 38));
+        gfx_text(material.x + 8, material.y + 4, "> Materials", C_TEXT);
+    }
+    gfx_hline(r_props.x + 1, r_props.x + r_props.w - 2, r_props_values.y - 1, C_BORDER);
+    const char *property_title = hierarchy_component == HIERARCHY_TRANSFORM ? "Transform" :
+                                  hierarchy_component == HIERARCHY_MESH ? "Mesh" :
+                                  hierarchy_component == HIERARCHY_MATERIAL ? "Materials" : "Light";
+    gfx_text(r_props_values.x + 10, r_props_values.y + 10, property_title, C_ACCENT);
 
     const struct mouse_state *m = input_mouse();
     enum prop_id rows[PROP_MAX_ROWS];
@@ -2472,7 +2476,7 @@ static void draw_properties(void)
         enum prop_id id = rows[row];
         struct rect minus = prop_minus(row);
         struct rect plus = prop_plus(row);
-        if (minus.y + minus.h > r_props.y + r_props.h) break;
+        if (minus.y + minus.h > r_props_values.y + r_props_values.h) break;
         int vx = r_props.x + 120;
         struct rect field = prop_value_rect(row);
         int editing = focus == FOCUS_PROP && id == prop_drag_id;
@@ -2539,49 +2543,18 @@ static void draw_properties(void)
         }
     }
     int note_y = prop_row_y(n) + 6;
-    if (is_surface(o) && note_y + 8 < r_props.y + r_props.h) {
+    if (hierarchy_component == HIERARCHY_MESH) {
+        gfx_text(r_props_values.x + 10, r_props_values.y + 30,
+                 o->kind == OBJECT_MESH ? "Imported or primitive mesh." : "This element has no mesh.", C_DIM);
+    } else if (is_surface(o) && note_y + 8 < r_props_values.y + r_props_values.h) {
         gfx_text(r_props.x + 10, note_y, "Roughness/metallic edit the shared material.", C_DIM);
-    } else if (o->kind == OBJECT_LIGHT && note_y + 8 < r_props.y + r_props.h) {
+    } else if (o->kind == OBJECT_LIGHT && note_y + 8 < r_props_values.y + r_props_values.h) {
         gfx_text(r_props.x + 10, note_y, o->spotlight ? "X tilt (0=down); Y heading." :
                                                      "Point lights shine in all directions.", C_DIM);
     }
     note_y += 14;
-    if (note_y + 8 < r_props.y + r_props.h) {
+    if (hierarchy_component != HIERARCHY_MESH && note_y + 8 < r_props_values.y + r_props_values.h) {
         gfx_text(r_props.x + 10, note_y, "Drag a value to scrub, click it to type.", C_DIM);
-    }
-}
-
-static void draw_ai(void)
-{
-    draw_panel(r_ai, "AI ASSISTANT");
-    const char *ai_status = platform_ai_status();
-    gfx_text(r_ai.x + r_ai.w - gfx_text_width(ai_status) - 10, r_ai.y + 6, ai_status, C_DIM);
-
-    int top = r_ai.y + HEADER_H + 6;
-    int bottom = r_ai_input.y - 6;
-    int capacity = (bottom - top) / 11;
-    int first = chat_count > capacity ? chat_count - capacity : 0;
-    gfx_set_clip((struct rect){r_ai.x + 1, top, r_ai.w - 2, bottom - top});
-    for (int i = first; i < chat_count; i++) {
-        gfx_text(r_ai.x + 8, top + (i - first) * 11, chat[i], chat_color[i]);
-    }
-    gfx_reset_clip();
-
-    uint32_t box = focus == FOCUS_AI ? C_ACCENT : C_BORDER;
-    gfx_fill_rect(r_ai_input.x, r_ai_input.y, r_ai_input.w, r_ai_input.h, rgb(18, 20, 26));
-    gfx_rect(r_ai_input.x, r_ai_input.y, r_ai_input.w, r_ai_input.h, box);
-
-    int cols = (r_ai_input.w - 16) / GFX_FONT_W;
-    const char *shown = ai_input;
-    if (ai_input_len > cols - 1) shown = ai_input + (ai_input_len - (cols - 1));
-    int x = r_ai_input.x + 6;
-    if (ai_input_len == 0 && focus != FOCUS_AI) {
-        gfx_text(x, r_ai_input.y + 6, "Ask the assistant...", C_DIM);
-    } else {
-        x = gfx_text(x, r_ai_input.y + 6, shown, C_TEXT);
-        if (focus == FOCUS_AI && (scene->frame / 20) % 2 == 0) {
-            gfx_fill_rect(x + 1, r_ai_input.y + 5, 2, 10, C_ACCENT);
-        }
     }
 }
 
@@ -2722,7 +2695,6 @@ void ui_draw(void)
     draw_hierarchy();
     draw_info();
     draw_properties();
-    draw_ai();
     draw_tabs();
     draw_status();
     draw_toolbar();

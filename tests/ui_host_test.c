@@ -98,7 +98,7 @@ static void test_view_modes(struct scene *scene, uint32_t *pixels)
     assert(viewport_difference(pixels, wire) == 0);
     press(KEY_BACKSPACE);
     press(KEY_ESCAPE);
-    click(1090, 110); /* Position X property */
+    click(1090, 240); /* Position X property */
     ui_update();
     press('v');
     ui_draw(); gfx_present();
@@ -129,35 +129,37 @@ static void test_material_editor(struct scene *scene)
 {
     scene_reset(scene);
     scene->animate = 0;
+    click(10, 10);
+    click(10, 30); /* Reset UI Play state with New Scene. */
     click(120, 630); /* Materials tab */
-    click(20, 765);  /* New base */
+    click(20, 758);  /* New base */
     assert(scene_material_count(scene) == 16);
-    click(1090, 105);
+    click(1090, 235);
     type("TestBase");
     assert(!strcmp(scene->materials[15].name, "TestBase"));
-    click(1090, 165);
+    click(1090, 295);
     type("123");
     assert((scene->materials[15].base_color >> 16) == 123);
-    click(1090, 225);
+    click(1090, 355);
     type("70");
     assert(scene->materials[15].roughness == 70);
     click(110, 765); /* Preset of selected base */
     assert(scene_material_count(scene) == 17 && scene->material_parent[16] == 16);
     assert(scene->material_overrides[16] == 0);
-    click(1055, 145); /* Override color */
+    click(1055, 275); /* Override color */
     assert(scene->material_overrides[16] == MATERIAL_OVERRIDE_COLOR);
-    click(1090, 165);
+    click(1090, 295);
     type("10");
     assert((scene->materials[16].base_color >> 16) == 10);
-    click(1055, 225); /* Override roughness */
-    click(1090, 225);
+    click(1055, 355); /* Override roughness */
+    click(1090, 355);
     type("25");
     assert(scene->materials[16].roughness == 25);
     scene->materials[15].roughness = 90;
     struct material effective;
     scene_material_resolve(scene, 16, &effective);
     assert(effective.roughness == 25);
-    click(1055, 225); /* Return roughness to inherited. */
+    click(1055, 355); /* Return roughness to inherited. */
     scene_material_resolve(scene, 16, &effective);
     assert(effective.roughness == 90);
     click(1170, 660); /* Apply visible preset to selected object. */
@@ -167,7 +169,7 @@ static void test_material_editor(struct scene *scene)
     click(470, 765); /* Duplicate preset */
     assert(scene_material_count(scene) == 18 && scene->material_parent[17] == 16 &&
            scene->material_overrides[17] == MATERIAL_OVERRIDE_COLOR);
-    click(1090, 105);
+    click(1090, 235);
     type("TestBase"); /* Duplicate names are rejected. */
     assert(strcmp(scene->materials[17].name, "TestBase"));
     click(200, 765); /* Done */
@@ -176,7 +178,8 @@ static void test_material_editor(struct scene *scene)
     assert(scene_material_count(scene) == 18);
     press(' ');
     click(46, 78); /* Return to element properties. */
-    click(1090, 305);
+    click(1090, 154); /* Select the Materials component. */
+    click(1090, 254); /* Roughness property. */
     ui_update();
     type("33");
     assert(scene->materials[16].roughness == 33 &&
@@ -197,11 +200,8 @@ int main(void)
     scene_reset(&scene);
     scene.animate = 0;
     ui_init(&scene);
-    click(14, 78); /* Expand the first hierarchy element. */
+    click(46, 78); /* Select the first scene element. */
     assert(scene_selected(&scene) == &scene.objects[0]);
-    click(46, 94); /* Select its Transform component. */
-    assert(scene_selected(&scene) == &scene.objects[0]);
-    click(14, 78); /* Collapse the hierarchy element. */
     test_view_modes(&scene, pixels);
     mouse.x = 500; mouse.y = 300; mouse.wheel = 1;
     ui_update();
@@ -268,38 +268,39 @@ int main(void)
     struct scene_object *light = scene_selected(&scene);
     assert(light && light->kind == OBJECT_LIGHT && light->spotlight && light->cone == 45 &&
            light->pitch == 32 && !light->cast_shadows);
+    click(1090, 138); /* Select the Light component in the Inspector. */
     type("cone 9");
     assert(light->cone == 45);
-    click(1090, 258); /* Shadow value field toggles without entering numeric editing. */
+    click(1090, 302); /* Shadow value field toggles without entering numeric editing. */
     assert(light->cast_shadows);
-    click(1090, 241); /* Cone value field supports typing. */
+    click(1090, 285); /* Cone value field supports typing. */
     ui_update();
     type("80");
     assert(light->cone == 80);
     uint32_t previous = light->light_color;
-    click(1090, 275);
+    click(1090, 319);
     ui_update();
     type("12");
     assert(light->light_color == ((previous & 0x00ffff) | 0x0c0000));
-    click(1090, 292);
+    click(1090, 336);
     ui_update();
     type("345");
     assert(((light->light_color >> 8) & 255) == 255);
-    click(1240, 309);
+    click(1240, 353);
     assert((light->light_color & 255) == ((previous & 255) == 255 ? 255 : (previous & 255) + 1));
-    click(1090, 326);
+    click(1090, 370);
     ui_update();
     type("0");
     assert(light->light_alpha == 0);
     assert(scene.objects[4].light_alpha == 255);
-    mouse.x = 1090; mouse.y = 326; mouse.left = 1; mouse.left_pressed = 1;
+    mouse.x = 1090; mouse.y = 370; mouse.left = 1; mouse.left_pressed = 1;
     ui_update();
     mouse.left_pressed = 0; mouse.x += 20;
     ui_update();
     mouse.left = 0;
     ui_update();
     assert(light->light_alpha == 20);
-    click(1090, 190); /* Presets must not overwrite alpha. */
+    click(1090, 370); /* Presets must not overwrite alpha. */
     assert(light->light_alpha == 20);
     test_material_editor(&scene);
     ui_draw();

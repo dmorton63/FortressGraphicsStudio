@@ -39,9 +39,8 @@ layout:
   Paint applies the toolbar paint material (click the swatch or a MATERIALS
   tile to change it). Camera always orbits; with other tools, dragging empty space
   orbits. Play animates the scene and Stop restores the edited state.
-- **Hierarchy** – a tree view of objects in the scene (cubes, spheres, meshes,
-  empties and lights). Click `+` or `-` beside an element to expand or collapse
-  it; selecting a component shows only that component's relevant properties
+- **Hierarchy** – a flat scene list of objects (cubes, spheres, meshes, empties
+  and lights). Select an object to show its components in the Inspector.
 - **Viewport** – software-rendered perspective scene with a grid,
   back-face culling, near-plane clipping, triangle rasterization and a per-pixel
   depth buffer. Intersecting surfaces and the ground are depth-tested instead
